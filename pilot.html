@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>نحو — تحويل ملفات PDF العربية إلى Word</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --ink:#17211f; --muted:#5b6b67; --teal:#0f6b5c; --teal-soft:#e8f3f0;
+    --sand:#f8f3e9; --line:#dbe4e0; --gold:#b98a2f;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:#e9eeec;color:var(--ink);font-family:'Cairo',system-ui,sans-serif}
+  .page{
+    width:210mm;min-height:297mm;margin:0 auto;background:#fff;padding:12mm 14mm 8mm;
+    position:relative;display:flex;flex-direction:column;
+  }
+  .top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);padding-bottom:8px}
+  .brand{display:flex;align-items:center;gap:10px}
+  .mark{
+    width:42px;height:42px;border-radius:12px;background:var(--teal);color:#fff;
+    display:flex;align-items:center;justify-content:center;font-family:'Amiri',serif;font-size:24px;font-weight:700;
+  }
+  .brand h1{font-family:'Amiri',serif;font-size:25px;line-height:1;margin:0;font-weight:700}
+  .brand p{margin:4px 0 0;font-size:9.5px;color:var(--muted)}
+  .contact{text-align:left;font-size:9.5px;color:var(--muted);line-height:1.7}
+  .hero{margin:10px 0 8px}
+  .hero h2{font-family:'Amiri',serif;font-size:26px;line-height:1.35;margin:0 0 6px;font-weight:700}
+  .hero h2 em{font-style:normal;color:var(--teal)}
+  .hero p{margin:0;font-size:11px;line-height:1.9;color:#33413d;max-width:175mm}
+  .grid{display:grid;grid-template-columns:1.15fr .85fr;gap:10px;margin-bottom:10px}
+  .card{background:var(--sand);border:1px solid var(--line);border-radius:12px;padding:8px 11px}
+  .card.teal{background:var(--teal-soft);border-color:#cfe3de}
+  .card h3{margin:0 0 6px;font-size:12px;color:var(--teal);font-weight:800}
+  ul{margin:0;padding:0 14px 0 0;font-size:10px;line-height:1.85}
+  li{margin-bottom:2px}
+  .price{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:2px 0 8px}
+  .p{border:1px solid var(--line);border-radius:12px;padding:9px 10px;background:#fff}
+  .p.hot{border-color:var(--teal);box-shadow:0 0 0 2px var(--teal-soft)}
+  .p .label{font-size:9px;color:var(--muted);margin-bottom:3px}
+  .p .amount{font-size:15px;font-weight:800;color:var(--ink);line-height:1.3}
+  .p .amount small{font-size:9px;font-weight:600;color:var(--muted)}
+  .p .note{font-size:8.5px;color:var(--muted);line-height:1.6;margin-top:3px}
+  .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:6px}
+  .step{border-right:3px solid var(--gold);padding:2px 9px 2px 0}
+  .step b{display:block;font-size:10.5px;margin-bottom:2px}
+  .step span{font-size:9px;color:var(--muted);line-height:1.6}
+  .foot{margin-top:auto;border-top:1px solid var(--line);padding-top:7px;display:flex;justify-content:space-between;gap:10px;align-items:flex-end}
+  .foot .cta{font-size:11px;font-weight:800;color:var(--teal)}
+  .foot .small{font-size:8.5px;color:var(--muted);line-height:1.6;max-width:120mm}
+  .badge{display:inline-block;background:var(--teal);color:#fff;font-size:9px;font-weight:700;border-radius:999px;padding:3px 9px;margin-bottom:6px}
+  .cmp{width:100%;border-collapse:collapse;font-size:9px;margin-top:4px}
+  .cmp th,.cmp td{border:1px solid var(--line);padding:3px 5px;text-align:right}
+  .cmp th{background:#fff;font-weight:700;color:var(--muted)}
+  .cmp .bad{color:#a33;font-family:monospace;direction:ltr;text-align:right}
+  .cmp .good{color:var(--teal);font-family:monospace;direction:ltr;text-align:right}
+  @page{size:A4;margin:0}
+  @media print{
+    html,body{background:#fff}
+    .page{width:210mm;min-height:297mm;margin:0;box-shadow:none}
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="top">
+    <div class="brand">
+      <div class="mark">ن</div>
+      <div>
+        <h1>نحو</h1>
+        <p>من PDF عربي إلى Word قابل للتعديل — <b>بنفس تصميمه</b> وألوانه وخطوطه الفاصلة</p>
+      </div>
+    </div>
+    <div class="contact">
+      واتساب: <span dir="ltr">+216 56 636 213</span><br>
+      البريد: <span dir="ltr">haljazairi24@gmail.com</span>
+    </div>
+  </div>
+
+  <div class="hero">
+    <span class="badge">لمكاتب الترجمة المحلّفة والمكاتب القانونية</span>
+    <h2>من PDF إلى Word <em>في دقائق</em>، لا في ساعات.</h2>
+    <p>
+      ملفات PDF العربية لا تتحول: الحروف تأتي مقطّعة، والكلمة تُقرأ نصفين،
+      وحتى المحوّل الذي يقرأ العربية يدمر التصميم: العناوين الملوّنة والإطار والخطوط
+      الفاصلة تصبح نصاً مسطّحاً. «نحو» يعيد الملف <b>كما هو</b>: نفس الأماكن، نفس
+      الألوان، اتجاه RTL، ملف <span dir="ltr">.docx</span> عادي تفتحه في Word.
+    </p>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3>ماذا نفعل؟</h3>
+      <ul>
+        <li><b>PDF ← Word:</b> كل سطر في مكانه الأصلي، مع العناوين والألوان والخطوط الفاصلة.</li>
+        <li><b>تنظيف Word:</b> ضبط الاتجاه (RTL)، الخطوط، الترقيم العربي، واتجاه الجداول.</li>
+        <li><b>PDF ممسوح ضوئياً:</b> يُقرأ بالتعرف الضوئي على الحروف، لا يُترك فارغاً.</li>
+        <li>معالجة دفعات: 100+ صفحة في الطلب الواحد.</li>
+        <li>يعمل على جهاز المكتب: ملفات عملائكم لا تُرفع إلى أي خدمة سحابية.</li>
+      </ul>
+    </div>
+    <div class="card teal">
+      <h3>لماذا يستحق؟</h3>
+      <ul>
+        <li>ملف 20 صفحة = <b>3–4 ساعات نسخ</b> يدوي. مع «نحو»: 20 دقيقة مراجعة.</li>
+        <li>دقة استرجاع الكلمات: <b>96.5%</b> مقابل 34.8% لأدوات التحويل المعروفة.</li>
+        <li>التصميم والجداول والمواد القانونية تُحفظ، لا تُعاد كتابتها.</li>
+      </ul>
+      <table class="cmp">
+        <tr><th>الأداة</th><th>النتيجة</th></tr>
+        <tr><td>محوّل عادي</td><td class="bad">الف صل</td></tr>
+        <tr><td>نحو</td><td class="good">الفصل 107 م.ل.ع</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="price">
+    <div class="p">
+      <div class="label">التجربة</div>
+      <div class="amount">10 صفحات <small>مجاناً</small></div>
+      <div class="note">أرسل ملفاً حالياً، نعيده Word خلال 48 ساعة.</div>
+    </div>
+    <div class="p">
+      <div class="label">الطلب التجريبي</div>
+      <div class="amount">100 دينار <small>/ 100 صفحة</small></div>
+      <div class="note">مراجعة يدوية قبل التسليم، تسليم خلال 48 ساعة.</div>
+    </div>
+    <div class="p hot">
+      <div class="label">الاشتراك الشهري</div>
+      <div class="amount">250 دينار <small>/ 300 صفحة</small></div>
+      <div class="note">أولوية 24 ساعة، مراجعة لكل ملف، إلغاء في أي وقت.</div>
+    </div>
+  </div>
+
+  <div class="steps">
+    <div class="step"><b>1. أرسل الملف</b><span>PDF على واتساب، حتى 10 صفحات للتجربة.</span></div>
+    <div class="step"><b>2. نحوّل ونراجع</b><span>تحويل آلي، ثم مراجعة بشرية للأسماء والأرقام والاقتباسات.</span></div>
+    <div class="step"><b>3. تستلم</b><span>ملف DOCX باتجاه RTL، خلال 48 ساعة.</span></div>
+  </div>
+
+  <div class="foot">
+    <div>
+      <div class="cta">ابدأ بالـ 10 صفحات المجانية → واتساب: <span dir="ltr">+216 56 636 213</span></div>
+      <div class="small">
+        الضمان: استرجاع كامل إذا لم نسلّم في الوقت المتفق عليه.
+        النتيجة مسودة مراجعة؛ لا ندّعي دقة 100% في الأسماء والأرقام، والمكتب يراجعها كما يراجع عمل أي مساعد.
+        لا ترجمة محلفة، ولا صياغة نيابة عن العميل.
+      </div>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

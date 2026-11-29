@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Downloaded language data (fetch with tool/download-tessdata.sh)
+tool/tessdata/
+
+# Scratch / test output
+*.report.json
+*-nahw.docx
+*-nahw-check.pdf

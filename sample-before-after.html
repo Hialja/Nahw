@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>نحو — نموذج قبل/بعد: من PDF إلى Word</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root{--ink:#17211f;--muted:#5b6b67;--teal:#0f6b5c;--teal-soft:#e8f3f0;--sand:#f8f3e9;--line:#dbe4e0;--gold:#b98a2f}
+  *{box-sizing:border-box}
+  body{margin:0;background:#e9eeec;font-family:'Cairo',system-ui,sans-serif;color:var(--ink)}
+  .page{width:210mm;min-height:297mm;margin:0 auto;background:#fff;padding:16mm 16mm 12mm;display:flex;flex-direction:column}
+  .top{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:1px solid var(--line);padding-bottom:9px}
+  .brand{display:flex;align-items:center;gap:10px}
+  .mark{width:40px;height:40px;border-radius:11px;background:var(--teal);color:#fff;display:flex;align-items:center;justify-content:center;font-family:'Amiri',serif;font-size:22px}
+  .brand h1{margin:0;font-family:'Amiri',serif;font-size:24px;line-height:1}
+  .brand p{margin:4px 0 0;font-size:9px;color:var(--muted)}
+  .tag{font-size:9.5px;color:var(--muted);text-align:left;line-height:1.7}
+  h2{font-family:'Amiri',serif;font-size:22px;margin:14px 0 4px;font-weight:700}
+  .sub{font-size:10.5px;color:var(--muted);margin:0 0 10px;line-height:1.8}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .col{border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column}
+  .col header{padding:7px 11px;font-size:10.5px;font-weight:800;border-bottom:1px solid var(--line)}
+  .col.before header{background:#f1f4f3;color:var(--muted)}
+  .col.after header{background:var(--teal);color:#fff}
+  .body{padding:9px 11px;font-size:10.5px;line-height:1.9;flex:1}
+  .before .body{color:#4a5653}
+  .after .body{font-family:'Amiri',serif;font-size:12px;line-height:1.9;color:var(--ink)}
+  .broken{font-family:monospace;font-size:9.5px;line-height:2.1;color:#6b3b3b;direction:rtl}
+  .broken mark{background:#fbe9e7;color:#8c2f2f}
+  .gap{display:block;margin:6px 0;padding:4px 6px;border:1px dashed #d9b3ad;border-radius:6px;font-family:'Cairo',sans-serif;font-size:8.5px;color:#8c2f2f;text-align:center}
+  table.mini{width:100%;border-collapse:collapse;font-size:8.5px;font-family:'Cairo',sans-serif;margin-top:8px}
+  table.mini th,table.mini td{border:1px solid var(--line);padding:3px 5px;text-align:right}
+  table.mini th{background:var(--sand);font-weight:700;color:var(--muted)}
+  .notes{margin-top:11px;background:var(--sand);border:1px solid var(--line);border-radius:12px;padding:10px 13px}
+  .notes h3{margin:0 0 5px;font-size:11px;color:var(--teal)}
+  .notes ul{margin:0;padding:0 15px 0 0;font-size:10px;line-height:1.9;color:#33413d}
+  .notes b{color:var(--ink)}
+  .foot{margin-top:auto;border-top:1px solid var(--line);padding-top:8px;display:flex;justify-content:space-between;gap:10px;font-size:9px;color:var(--muted);line-height:1.6}
+  .cta{font-weight:800;color:var(--teal);font-size:10.5px}
+  @page{size:A4;margin:0}
+  @media print{body{background:#fff}.page{margin:0}}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="top">
+    <div class="brand">
+      <div class="mark">ن</div>
+      <div>
+        <h1>نحو</h1>
+        <p>من PDF عربي إلى Word قابل للتعديل</p>
+      </div>
+    </div>
+    <div class="tag">نموذج توضيحي<br>صفحة من مذكرة قانونية — بلا بيانات عميل</div>
+  </div>
+
+  <h2>نفس الصفحة، نتيجتان</h2>
+  <p class="sub">
+    صفحة عربية فيها جدول ومصطلحات فرنسية، حُوّلت بأداة تحويل معروفة ثم بـ«نحو».
+    القياس على الكلمات: المحوّل العادي استرجع 34.8%، و«نحو» 96.5%.
+  </p>
+
+  <div class="cols">
+    <div class="col before">
+      <header>قبل — محوّل عادي</header>
+      <div class="body broken">
+        الف <mark>ص ل</mark> الثاني : المس وولية المدنية عن الأض رار البيئية<br>
+        يُعرّف الضرر البيئي في الفقه القانوني بأنه <mark>ك ل</mark> اعتداء على عناصر
+        البيئة من ماء وه واء وتربة , سواء كان هذا الاعتداء<br>
+        مباشراً أو غير مباشر . وقد وسّع المشرّع التونسي نطاق الحماية بموجب<br>
+        <span class="gap">الجدول 1: مقارنة الأنظمة القانونية — مفقود بالكامل</span>
+        القضاء التونسي , فقد استقرّ على تعويض الضرر البيئي بمقتضى الفصل<br>
+        <mark>1116ط1465001158</mark> من مجلة الالتزامات والعقود , مع اعتماد<br>
+        معايير ثلاثة : (1) تحقق الضرر , (2) العلاقة السببية , (3) عدم<br>
+        مشروعية النشاط . وقد بلغت قيمة التعويضات المحكوم بها في بعض<br>
+        القضايا 250.000 دينار .
+      </div>
+    </div>
+    <div class="col after">
+      <header>بعد — نحو</header>
+      <div class="body">
+        الفصل الثاني: المسؤولية المدنية عن الأضرار البيئية<br><br>
+        يُعرّف الضرر البيئي في الفقه القانوني بأنه كلّ اعتداء على عناصر البيئة من ماء
+        وهواء وتربة، مباشراً أو غير مباشر. وقد وسّع المشرّع التونسي نطاق الحماية بموجب
+        القانون عدد 88 لسنة 1988.
+        <table class="mini">
+          <tr><th>النظام</th><th>الأساس القانوني</th><th>نطاق التعويض</th></tr>
+          <tr><td>التونسي</td><td>الفصل 107 م.ل.ع</td><td>الضرر المباشر</td></tr>
+          <tr><td>الفرنسي</td><td>المادة 1247 م.م</td><td>الضرر البيئي الخالص</td></tr>
+          <tr><td>الأوروبي</td><td>توجيه CE/2004/35</td><td>الأضرار البيئية الكبرى</td></tr>
+        </table>
+        <div style="margin-top:8px">
+          القضاء التونسي، فقد استقرّ على تعويض الضرر البيئي بمقتضى الفصل 107 من مجلة
+          الالتزامات والعقود، مع اعتماد معايير ثلاثة: (1) تحقق الضرر، (2) العلاقة
+          السببية، (3) عدم مشروعية النشاط.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <h3>ما الفرق فعلياً؟</h3>
+    <ul>
+      <li><b>الكلمات سليمة:</b> لا «الف ص ل» ولا «وه واء». المحوّل العادي يقرأ الحرف منفرداً لأن PDF يخزّن كل رمز على حدة.</li>
+      <li><b>الجدول عاد:</b> خلايا الجدول تُقرأ بموقعها الهندسي، فتُبنى كجدول Word حقيقي باتجاه من اليمين إلى اليسار.</li>
+      <li><b>المصطلح الفرنسي سليم:</b> الأرقام والرموز اللاتينية لا تُدمج في الكلمة العربية المجاورة.</li>
+      <li><b>الترقيم عربي:</b> الفاصلة اللاتينية تُحوّل إلى «،»، وعلامة الاستفهام إلى «؟».</li>
+      <li><b>التصميم باقٍ:</b> العناوين والخطوط الفاصلة تبقى في أماكنها وألوانها في ملف Word.</li>
+      <li><b>مراجعة بشرية:</b> الأسماء والأرقام والاقتباسات تُراجع يدوياً قبل التسليم — لهذا نسمّيها مسودة مراجعة.</li>
+    </ul>
+  </div>
+
+  <div class="foot">
+    <div>
+      <div class="cta">أرسل 10 صفحات من ملفاتك — نعيدها Word خلال 48 ساعة، مجاناً.</div>
+      <div>واتساب: <span dir="ltr">+216 56 636 213</span> · البريد: <span dir="ltr">haljazairi24@gmail.com</span></div>
+    </div>
+    <div>النتيجة مسودة مراجعة. المراجعة النهائية مسؤولية المكتب.</div>
+  </div>
+</div>
+</body>
+</html>

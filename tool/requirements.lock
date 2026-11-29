@@ -1,0 +1,10 @@
+# Exact versions used by the validated environment (Python 3.12+/3.14, Linux).
+# numpy 2.5 and pillow 13 require Python >= 3.12, so no 3.10/3.11 matrix.
+# Install with: python -m pip install -r requirements.lock
+lxml==6.2.0
+numpy==2.5.5
+pillow==13.0.0
+pymupdf==2.2
+pytesseract==0.3.13
+python-docx==1.2.0
+pytest==8.3.4

@@ -1,0 +1,30 @@
+[project]
+name = "docdesk"
+version = "0.1.0"
+description = "Arabic-first PDF/DOCX conversion and cleanup for translation and legal offices"
+requires-python = ">=3.12"
+dependencies = [
+    "pymupdf>=2.0",
+    "python-docx>=1.1",
+    "pytesseract>=0.3.10",
+    "pillow>=10",
+    "numpy>=1.26",
+    "lxml>=5.0",
+]
+
+[project.optional-dependencies]
+pdf = ["weasyprint>=60"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+docdesk = "docdesk.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["docdesk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

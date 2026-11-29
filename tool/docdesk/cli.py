@@ -1,0 +1,560 @@
+"""Command line interface."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pymupdf
+
+from . import __version__
+from .clean import DEFAULT_FONT, clean_docx
+from .coverage import docx_words, measure, source_words, write_report
+from .docxbuild import build
+from .layout import build_layout
+from .ocr import (
+    OcrFailure,
+    _available_languages,
+    elements_from_text_page,
+    low_confidence_words,
+    ocr_page,
+    require_languages,
+)
+from .pdftext import clean_text, needs_ocr
+
+MIN_COVERAGE = 98.0
+_NUMBER_RE = re.compile(r"(?<![\w])[+]?\d[\d\u0660-\u0669/,.\-]*(?![\w])")
+
+
+class CliError(Exception):
+    """A user-facing failure with a clean message and a non-zero exit code."""
+
+    def __init__(self, message: str, *, exit_code: int = 2, summary=None):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.summary = summary
+
+
+def _tessdata(value: str | None) -> str | None:
+    """Find tessdata for editable, system and container installs alike."""
+    candidates = []
+    if value:
+        candidates.append(Path(value))
+    elif os.environ.get("TESSDATA_PREFIX"):
+        candidates.append(Path(os.environ["TESSDATA_PREFIX"]))
+    candidates.extend(
+        [
+            Path(__file__).resolve().parent.parent / "tessdata",
+            Path("/opt/docdesk/tessdata"),
+            Path("/usr/local/share/tessdata"),
+            Path("/usr/share/tessdata"),
+            Path.home() / ".local/share/tessdata",
+        ]
+    )
+    for candidate in candidates:
+        if (candidate / "ara.traineddata").is_file():
+            os.environ["TESSDATA_PREFIX"] = str(candidate)
+            # The available-language cache depends on this environment variable.
+            _available_languages.cache_clear()
+            return str(candidate)
+    return None
+
+
+def _require_ocr_if_needed(doc, args) -> None:
+    """Verify the Arabic model before any page is actually sent to Tesseract."""
+    if getattr(args, "no_ocr", False):
+        return
+    if getattr(args, "force_ocr", False) or any(
+        needs_ocr(page.get_text("text"))[0] for page in doc
+    ):
+        require_languages(("ara",))
+
+
+def _open(
+    path: str,
+    *,
+    password: str | None = None,
+    max_pages: int | None = None,
+    max_mb: float | None = None,
+    allow_repaired: bool = False,
+) -> pymupdf.Document:
+    """Open a PDF, failing loudly on every bad-input case we can detect."""
+    source = Path(path)
+    if not source.is_file():
+        raise CliError(f"file not found: {path}")
+    if max_mb and source.stat().st_size > max_mb * 1024 * 1024:
+        raise CliError(
+            f"file is larger than the {max_mb:g} MB limit: {path}; "
+            "raise --max-mb if this is expected"
+        )
+    try:
+        doc = pymupdf.open(str(source))
+    except (pymupdf.FileDataError, pymupdf.EmptyFileError, OSError) as exc:
+        raise CliError(f"cannot read PDF {path}: {exc}") from exc
+
+    if doc.needs_pass:
+        if not password or not doc.authenticate(password):
+            doc.close()
+            raise CliError(
+                f"PDF is encrypted: {path}; pass --password (or decrypt it first)",
+                exit_code=3,
+            )
+    if getattr(doc, "is_repaired", False) and not allow_repaired:
+        doc.close()
+        raise CliError(
+            f"PDF is damaged or truncated: {path}; MuPDF had to repair it. "
+            "Re-export the file, or pass --allow-repaired to accept the damage."
+        )
+    if doc.page_count == 0:
+        doc.close()
+        raise CliError(f"PDF has 0 pages: {path}; refusing to write an empty DOCX")
+    count = doc.page_count
+    if max_pages and count > max_pages:
+        doc.close()
+        raise CliError(
+            f"PDF has {count} pages, above the {max_pages}-page limit; "
+            "raise --max-pages if this is expected"
+        )
+    return doc
+
+
+def _numbers(elements=None, words=None) -> list[str]:
+    found = set()
+    if elements is not None:
+        for el in elements:
+            if hasattr(el, "text"):
+                found.update(_NUMBER_RE.findall(el.text))
+            else:
+                for row in el.rows:
+                    for cell in row:
+                        found.update(_NUMBER_RE.findall(cell))
+    for word in words or []:
+        found.update(_NUMBER_RE.findall(word))
+    return sorted(found)
+
+
+def _report_and_check(
+    args,
+    out: str,
+    doc: pymupdf.Document,
+    *,
+    mode: str,
+    pages_ocr: int,
+    low_confidence: list[dict],
+    numbers: list[str],
+) -> dict:
+    """Measure editable coverage, write report.json, and refuse silent loss."""
+    editable = docx_words(out)
+    if pages_ocr:
+        coverage = {
+            "status": "not_applicable",
+            "reason": "OCR pages have no source text layer to compare against",
+            "source_words": 0,
+            "editable_words": len(editable),
+        }
+        # Layout OCR has no element list to scan for numbers; read them back
+        # from the DOCX so the reviewer still gets the numeric checklist.
+        numbers = numbers or _numbers(words=editable)
+    else:
+        coverage = measure(source_words(doc), editable)
+        coverage["status"] = (
+            "pass" if coverage["coverage"] >= args.min_coverage else "fail"
+        )
+
+    report_path = args.report or str(Path(out).with_name(Path(out).stem + ".report.json"))
+    write_report(
+        report_path,
+        coverage,
+        low_confidence=low_confidence,
+        numbers=numbers,
+        pages=doc.page_count,
+        mode=mode,
+    )
+    return {
+        "coverage": coverage,
+        "report": report_path,
+        "low_confidence_count": len(low_confidence),
+        "numbers_flagged": len(numbers),
+    }
+
+
+def cmd_info(args) -> dict:
+    with _open(
+        args.pdf,
+        password=args.password,
+        max_pages=args.max_pages,
+        max_mb=args.max_mb,
+        allow_repaired=args.allow_repaired,
+    ) as doc:
+        pages = []
+        for i, page in enumerate(doc):
+            text = page.get_text("text")
+            flag, reason = needs_ocr(text)
+            pages.append(
+                {
+                    "page": i + 1,
+                    "chars": len(text.strip()),
+                    "needs_ocr": flag,
+                    "reason": reason,
+                }
+            )
+        return {"file": args.pdf, "pages": len(doc), "analysis": pages}
+
+
+def cmd_pdf2docx(args) -> dict:
+    _tessdata(args.tessdata)
+    out = args.out or str(Path(args.pdf).with_suffix(".docx"))
+    doc = _open(
+        args.pdf,
+        password=args.password,
+        max_pages=args.max_pages,
+        max_mb=args.max_mb,
+        allow_repaired=args.allow_repaired,
+    )
+    _require_ocr_if_needed(doc, args)
+
+    all_elements = []
+    try:
+        if getattr(args, "mode", "layout") == "layout":
+            summary = build_layout(
+                args.pdf,
+                out,
+                font=args.font,
+                dpi=args.dpi,
+                lang=args.lang,
+                psm=args.psm,
+                force_ocr=args.force_ocr,
+                no_ocr=args.no_ocr,
+                source=doc,
+                timeout=args.timeout,
+            )
+            pages_ocr = int(summary.get("pages_ocr", 0))
+            low_confidence = list(summary.get("low_confidence", []))
+        else:
+            elements = []
+            low_confidence = []
+            ocr_pages = 0
+            text_pages = 0
+            for page in doc:
+                flag, _reason = needs_ocr(page.get_text("text"))
+                if args.no_ocr:
+                    flag = False
+                if args.force_ocr:
+                    flag = True
+                if flag:
+                    ocr_pages += 1
+                    page_elements = ocr_page(
+                        page,
+                        dpi=args.dpi,
+                        lang=args.lang,
+                        psm=args.psm,
+                        timeout=args.timeout,
+                    )
+                else:
+                    text_pages += 1
+                    page_elements = elements_from_text_page(page, dpi=args.dpi)
+                elements.extend(page_elements)
+                low_confidence.extend(low_confidence_words(page_elements))
+
+            all_elements = elements
+            summary = build(elements, out, font=args.font)
+            summary.update(
+                {
+                    "pages": doc.page_count,
+                    "pages_ocr": ocr_pages,
+                    "pages_text_layer": text_pages,
+                }
+            )
+            pages_ocr = ocr_pages
+
+        summary.update({"file": args.pdf, "out": out})
+        summary.update(
+            _report_and_check(
+                args,
+                out,
+                doc,
+                mode=getattr(args, "mode", "layout"),
+                pages_ocr=pages_ocr,
+                low_confidence=low_confidence,
+                numbers=_numbers(
+                    elements=all_elements or None,
+                    words=source_words(doc) if not pages_ocr else None,
+                ),
+            )
+        )
+
+        cov = summary["coverage"]
+        if cov["status"] == "fail":
+            message = (
+                f"editable coverage {cov['coverage']}% is below "
+                f"{args.min_coverage}% ({cov['missing_count']} words missing)"
+            )
+            if args.allow_low_coverage:
+                summary["warning"] = message
+            else:
+                raise CliError(message, exit_code=4, summary=summary)
+        return summary
+    except OcrFailure as exc:
+        raise CliError(str(exc), exit_code=6) from exc
+    finally:
+        doc.close()
+
+
+def cmd_pdf2txt(args) -> dict:
+    _tessdata(args.tessdata)
+    with _open(
+        args.pdf,
+        password=args.password,
+        max_pages=args.max_pages,
+        max_mb=args.max_mb,
+        allow_repaired=args.allow_repaired,
+    ) as doc:
+        _require_ocr_if_needed(doc, args)
+        chunks = []
+        ocr_pages = 0
+        for page in doc:
+            text = page.get_text("text")
+            flag, _reason = needs_ocr(text)
+            if args.force_ocr:
+                flag = True
+            if args.no_ocr:
+                flag = False
+            if flag:
+                ocr_pages += 1
+                elements = ocr_page(
+                    page,
+                    dpi=args.dpi,
+                    lang=args.lang,
+                    psm=args.psm,
+                    timeout=args.timeout,
+                )
+                body = "\n\n".join(
+                    e.text if hasattr(e, "text") else "" for e in elements
+                )
+            else:
+                body = "\n".join(ln.strip() for ln in text.splitlines() if ln.strip())
+            chunks.append(clean_text(body))
+
+        out = args.out or str(Path(args.pdf).with_suffix(".txt"))
+        Path(out).write_text("\n\n".join(chunks), encoding="utf-8")
+        return {
+            "file": args.pdf,
+            "out": out,
+            "pages": len(doc),
+            "pages_ocr": ocr_pages,
+            "chars": sum(len(c) for c in chunks),
+        }
+
+
+def cmd_clean(args) -> dict:
+    src = Path(args.docx)
+    if not src.is_file():
+        raise CliError(f"file not found: {args.docx}")
+    out = args.out or str(src.with_name(src.stem + "-clean.docx"))
+    summary = clean_docx(str(src), out, font=args.font)
+    summary.update({"file": str(src), "out": out})
+    return summary
+
+
+def _soffice() -> str:
+    for name in ("soffice", "libreoffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise CliError("LibreOffice (soffice) is required for DOCX -> PDF")
+
+
+def cmd_docx2pdf(args) -> dict:
+    src = Path(args.docx).resolve()
+    if not src.is_file():
+        raise CliError(f"file not found: {args.docx}")
+    out = Path(args.out).resolve() if args.out else src.with_suffix(".pdf")
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # A private profile stops LibreOffice reusing a running instance, which
+        # silently ignores --convert-to and leaves no output behind.
+        profile = Path(tmp) / "profile"
+        try:
+            proc = subprocess.run(
+                [
+                    _soffice(),
+                    f"-env:UserInstallation=file://{profile}",
+                    "--headless",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    tmp,
+                    str(src),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=args.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CliError(
+                f"LibreOffice timed out after {args.timeout}s converting {src}"
+            ) from exc
+        produced = Path(tmp) / f"{src.stem}.pdf"
+        if proc.returncode != 0 or not produced.is_file():
+            detail = (proc.stderr or proc.stdout).strip()
+            message = "LibreOffice could not convert the file"
+            raise CliError(message + (f": {detail}" if detail else ""))
+        shutil.move(str(produced), out)
+
+    with _open(str(out), max_pages=args.max_pages, max_mb=args.max_mb) as pdf:
+        pages = len(pdf)
+    return {"file": str(src), "out": str(out), "pages": pages, "mode": "docx2pdf"}
+
+
+def cmd_batch(args) -> dict:
+    """Convert a folder of PDFs, reporting each file on its own line."""
+    root = Path(args.directory)
+    if not root.is_dir():
+        raise CliError(f"directory not found: {args.directory}")
+    files = sorted(
+        p for p in root.rglob(args.pattern) if p.is_file()
+    ) if args.recursive else sorted(p for p in root.glob(args.pattern) if p.is_file())
+    if not files:
+        raise CliError(f"no files matching {args.pattern!r} in {args.directory}")
+
+    results = []
+    for pdf in files:
+        per = argparse.Namespace(**vars(args))
+        per.pdf = str(pdf)
+        per.out = str(Path(args.out_dir) / (pdf.stem + "-nahw.docx")) if args.out_dir else None
+        per.report = None
+        try:
+            summary = cmd_pdf2docx(per)
+            results.append(
+                {
+                    "file": str(pdf),
+                    "status": "ok",
+                    "out": summary["out"],
+                    "coverage": summary["coverage"]["status"],
+                }
+            )
+        except CliError as exc:
+            results.append({"file": str(pdf), "status": "error", "error": str(exc)})
+        print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+
+    failed = sum(1 for r in results if r["status"] == "error")
+    return {"files": len(results), "failed": failed, "results": results}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="docdesk",
+        description="Arabic-first PDF/DOCX conversion and cleanup.",
+    )
+    p.add_argument("--version", action="version", version=f"docdesk {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--dpi", type=int, default=300, help="render DPI (default 300)")
+    common.add_argument("--lang", default="ara", help="tesseract language (default ara)")
+    common.add_argument("--psm", type=int, default=3, help="tesseract page mode")
+    common.add_argument("--tessdata", default=None, help="path to tessdata folder")
+    common.add_argument("--font", default=DEFAULT_FONT, help="complex-script font")
+    common.add_argument("--password", default=None, help="password for an encrypted PDF")
+    common.add_argument(
+        "--allow-repaired",
+        action="store_true",
+        help="accept a damaged PDF that MuPDF must repair (not recommended)",
+    )
+    common.add_argument("--max-pages", type=int, default=500)
+    common.add_argument("--max-mb", type=float, default=200.0)
+    common.add_argument("--timeout", type=int, default=180, help="seconds per tool call")
+    common.add_argument(
+        "--min-coverage",
+        type=float,
+        default=MIN_COVERAGE,
+        help="fail below this editable-word coverage (default 98; 0 disables)",
+    )
+    common.add_argument("--report", default=None, help="path for review JSON")
+    common.add_argument(
+        "--allow-low-coverage",
+        action="store_true",
+        help="warn instead of failing when coverage is below --min-coverage",
+    )
+
+    i = sub.add_parser("info", help="report whether each page needs OCR", parents=[common])
+    i.add_argument("pdf")
+    i.set_defaults(func=cmd_info)
+
+    d = sub.add_parser("pdf2docx", parents=[common], help="PDF -> editable DOCX")
+    d.add_argument("pdf")
+    d.add_argument("-o", "--out")
+    d.add_argument("--force-ocr", action="store_true")
+    d.add_argument("--no-ocr", action="store_true")
+    d.add_argument(
+        "--mode",
+        choices=("layout", "text"),
+        default="layout",
+        help="layout keeps the original design; text gives clean flowing paragraphs",
+    )
+    d.set_defaults(func=cmd_pdf2docx)
+
+    t = sub.add_parser("pdf2txt", parents=[common], help="PDF -> clean UTF-8 text")
+    t.add_argument("pdf")
+    t.add_argument("-o", "--out")
+    t.add_argument("--force-ocr", action="store_true")
+    t.add_argument("--no-ocr", action="store_true")
+    t.set_defaults(func=cmd_pdf2txt)
+
+    c = sub.add_parser("clean", parents=[common], help="normalise an Arabic DOCX")
+    c.add_argument("docx")
+    c.add_argument("-o", "--out")
+    c.set_defaults(func=cmd_clean)
+
+    x = sub.add_parser(
+        "docx2pdf",
+        parents=[common],
+        help="DOCX -> PDF through LibreOffice (for round-trip checks)",
+    )
+    x.add_argument("docx")
+    x.add_argument("-o", "--out")
+    x.set_defaults(func=cmd_docx2pdf)
+
+    b = sub.add_parser("batch", parents=[common], help="convert every PDF in a folder")
+    b.add_argument("directory")
+    b.add_argument("--pattern", default="*.pdf")
+    b.add_argument("--out-dir", default=None)
+    b.add_argument("--recursive", action="store_true")
+    b.add_argument("--force-ocr", action="store_true")
+    b.add_argument("--no-ocr", action="store_true")
+    b.add_argument("--mode", choices=("layout", "text"), default="layout")
+    b.set_defaults(func=cmd_batch)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        summary = args.func(args)
+    except CliError as exc:
+        if exc.summary is not None:
+            print(json.dumps(exc.summary, ensure_ascii=False, indent=2))
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.exit_code
+    except OcrFailure as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 6
+    except (pymupdf.FileDataError, pymupdf.EmptyFileError, OSError) as exc:
+        print(f"error: cannot read file: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if isinstance(summary, dict) and summary.get("failed"):
+        return 5
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

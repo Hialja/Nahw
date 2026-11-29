@@ -1,0 +1,436 @@
+"""Production regression tests.
+
+Run from the tool/ directory:
+
+    python -m unittest discover -s tests -v
+
+The suite deliberately covers the failures that a visual check cannot see:
+uneditable text, broken input, lost word boundaries and invalid Word markup.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+import zipfile
+from collections import Counter
+from pathlib import Path
+
+import pymupdf
+from lxml import etree
+
+from docdesk.cli import CliError, _open, _tessdata, build_parser
+from docdesk.coverage import docx_words, measure, normalise, source_words
+from docdesk.docxbuild import build
+from docdesk.layout import FAINT_OPACITY, _trace_opacity, build_layout
+from docdesk.ocr import OcrFailure, Line, Para, elements_from_text_page, require_languages
+from docdesk.pdftext import mark_tokens, split_tokens
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def make_pdf(path: Path, lines: list[str], *, faint: bool = False) -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    for i, line in enumerate(lines):
+        page.insert_text((60, 100 + i * 30), line, fontsize=13, fontname="helv")
+    if faint:
+        page.insert_text(
+            (60, 500),
+            "COPIED DRAFT",
+            fontsize=70,
+            fontname="helv",
+            color=(0.5, 0.5, 0.5),
+            fill_opacity=0.1,
+            morph=(
+                pymupdf.Point(300, 500),
+                pymupdf.Matrix(1, 1).prerotate(45),
+            ),
+        )
+    doc.save(str(path))
+    doc.close()
+
+
+class TraceOpacityTests(unittest.TestCase):
+    def test_large_watermark_does_not_steal_body_text(self):
+        # A huge diagonal trace overlaps a body line more than the body's own
+        # trace. The old largest-overlap rule baked that line into the image.
+        body = (pymupdf.Rect(60, 100, 200, 115), 1.0, "الطرف الأول")
+        watermark = (pymupdf.Rect(50, 50, 550, 550), 0.1, "DRAFT")
+        self.assertEqual(_trace_opacity((60, 100, 200, 115), [watermark, body]), 1.0)
+
+    def test_faint_word_excluded_from_source_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "faint.pdf"
+            make_pdf(pdf, ["CONTRACT FINAL"], faint=True)
+            with pymupdf.open(str(pdf)) as doc:
+                words = source_words(doc)
+        self.assertIn("CONTRACT", words)
+        self.assertNotIn("COPIED", words)
+
+
+class CoverageTests(unittest.TestCase):
+    def test_missing_words_are_measured_not_assumed(self):
+        result = measure(["المحكمة", "التاريخ", "القاضي"], ["المحكمة", "التاريخ"])
+        self.assertEqual(result["source_words"], 3)
+        self.assertEqual(result["missing_count"], 1)
+        self.assertEqual(result["missing_words"], ["القاضي"])
+        self.assertAlmostEqual(result["coverage"], 66.67, places=2)
+
+    def test_punctuation_does_not_hide_a_word(self):
+        self.assertEqual(normalise("ملف.docx"), normalise("ملف.docx "))
+        self.assertEqual(normalise("إلى"), normalise("إلى"))
+
+    def test_script_digit_boundaries_are_split_before_scoring(self):
+        # PyMuPDF emits "نوفمبر24" as one word; the DOCX correctly holds two
+        # editable boxes. The gate must not count that as a missing word.
+        result = measure(["نوفمبر24", "جانفي10"], ["نوفمبر", "24", "جانفي", "10"])
+        self.assertEqual(result["coverage"], 100.0)
+        self.assertEqual(result["missing_count"], 0)
+
+    def test_single_digits_are_not_ignored(self):
+        # A digit-only token is a real legal value, not a single-letter token
+        # to be discarded. Dropping the old len(n) > 1 filter keeps it visible.
+        result = measure(["2026"], ["202"])
+        self.assertEqual(result["missing_words"], ["2026"])
+        self.assertEqual(result["coverage"], 0.0)
+
+    def test_latin_and_arabic_are_split_even_when_glued(self):
+        self.assertEqual(
+            split_tokens(["salahالحريف"]), ["salah", "الحريف"]
+        )
+        self.assertEqual(
+            measure(["salahالحريف"], ["salah", "الحريف"])["coverage"], 100.0
+        )
+
+    def test_reversed_watermark_tokens_are_recognised(self):
+        # Watermark text can be stored in reversed visual order.
+        marks = mark_tokens("تجريبي نموذج")
+        self.assertIn("نموذج", marks)
+        self.assertIn("تجريبي", marks)
+
+    def test_docx_words_includes_vml_textboxes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "in.pdf"
+            out = Path(tmp) / "out.docx"
+            make_pdf(pdf, ["COURT DECISION", "PARTY NAME"])
+            build_layout(str(pdf), str(out), no_ocr=True)
+            words = docx_words(out)
+        self.assertIn("COURT", words)
+        self.assertIn("PARTY", words)
+
+
+class BadInputTests(unittest.TestCase):
+    def test_truncated_pdf_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "bad.pdf"
+            make_pdf(pdf, ["عقد"])
+            pdf.write_bytes(pdf.read_bytes()[:400])
+            with self.assertRaises(CliError) as caught:
+                _open(str(pdf))
+        self.assertIn("damaged", str(caught.exception))
+
+    def test_encrypted_pdf_needs_password(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "locked.pdf"
+            doc = pymupdf.open()
+            doc.new_page().insert_text((50, 50), "secret")
+            doc.save(
+                str(pdf),
+                encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                user_pw="s3cret",
+                owner_pw="owner",
+            )
+            doc.close()
+            with self.assertRaises(CliError):
+                _open(str(pdf))
+            with _open(str(pdf), password="s3cret") as unlocked:
+                self.assertEqual(unlocked.page_count, 1)
+
+    def test_page_limit_is_enforced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "two.pdf"
+            doc = pymupdf.open()
+            doc.new_page()
+            doc.new_page()
+            doc.save(str(pdf))
+            doc.close()
+            with self.assertRaises(CliError):
+                _open(str(pdf), max_pages=1)
+
+    def test_cli_exits_nonzero_on_bad_input(self):
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "bad.pdf"
+            pdf.write_bytes(b"%PDF-1.7 truncated")
+            args = parser.parse_args(["pdf2docx", str(pdf), "-o", str(Path(tmp) / "o.docx")])
+            self.assertNotEqual(_run(args), 0)
+
+
+def _run(args) -> int:
+    try:
+        args.func(args)
+        return 0
+    except CliError as exc:
+        return exc.exit_code
+
+
+FIXTURES = [
+    "mock_arabic_court_judgment.pdf",
+    "mock_arabic_legal_case_report.pdf",
+    "mock_arabic_legal_contract.pdf",
+    "mock_arabic_legal_notice.pdf",
+    "mock_sworn_translator_file.pdf",
+]
+FIXTURE_DIR = Path(__file__).resolve().parents[1] / "test-files"
+
+
+class RealFixtureTests(unittest.TestCase):
+    """The gate must pass on the five real Arabic PDFs, in both modes.
+
+    Tiny synthetic Helvetica PDFs cannot catch a fused "نوفمبر24" token or a
+    watermark rule that deletes real words such as مدني. This test is the
+    regression net for exactly those two failures.
+    """
+
+    def test_every_fixture_passes_the_98_percent_gate(self):
+        missing = [name for name in FIXTURES if not (FIXTURE_DIR / name).is_file()]
+        if missing:
+            self.skipTest(f"fixtures not present: {', '.join(missing)}")
+        parser = build_parser()
+        for name in FIXTURES:
+            for mode in ("layout", "text"):
+                with self.subTest(fixture=name, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / "out.docx"
+                    args = parser.parse_args(
+                        [
+                            "pdf2docx",
+                            str(FIXTURE_DIR / name),
+                            "-o",
+                            str(out),
+                            "--no-ocr",
+                            "--mode",
+                            mode,
+                        ]
+                    )
+                    self.assertEqual(_run(args), 0)
+                    report = json.loads(out.with_suffix(".report.json").read_text())
+                    self.assertGreaterEqual(report["coverage"]["coverage"], 98.0)
+                    self.assertEqual(report["coverage"]["status"], "pass")
+
+    def test_faint_word_rule_keeps_real_content(self):
+        # The old 70%-letter-overlap rule deleted مدني and وأربعين because
+        # their letters occur in the watermark. Position plus whole-token
+        # match must not do that.
+        from docdesk.ocr import _faint_regions, _is_faint_word
+
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text(
+            (50, 50), "COPIED DRAFT", fontsize=40, fontname="helv", fill_opacity=0.1
+        )
+        faint = _faint_regions(page)
+        doc.close()
+        box = (50, 40, 300, 60)
+        self.assertTrue(_is_faint_word(box, "COPIED", faint))
+        self.assertFalse(_is_faint_word(box, "مدني", faint))
+        self.assertFalse(_is_faint_word(box, "وأربعين", faint))
+
+    def test_a_line_with_one_watermark_word_is_not_dropped(self):
+        from docdesk.ocr import _faint_regions, _is_faint_word
+
+        font = next(
+            Path("/usr/share/fonts").rglob("NotoNaskhArabic-Regular.ttf"), None
+        )
+        if font is None:
+            self.skipTest("Noto Naskh Arabic font not installed")
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_font(fontname="naskh", fontfile=str(font))
+        page.insert_text(
+            (50, 50), "نموذج تجريبي", fontsize=40, fontname="naskh", fill_opacity=0.1
+        )
+        faint = _faint_regions(page)
+        doc.close()
+        box = (50, 40, 300, 60)
+        self.assertTrue(_is_faint_word(box, "نموذج تجريبي", faint))
+        self.assertFalse(_is_faint_word(box, "نموذج القرار", faint))
+
+
+class TextModeTests(unittest.TestCase):
+    def test_digital_page_keeps_word_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "table.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=595, height=842)
+            for r, row in enumerate(
+                [("البند", "القيمة"), ("رسوم", "2026"), ("ضريبة", "1500")]
+            ):
+                for c, value in enumerate(row):
+                    x, y = 60 + c * 200, 100 + r * 35
+                    page.draw_rect(pymupdf.Rect(x, y, x + 200, y + 35), width=0.6)
+                    page.insert_text((x + 5, y + 22), value, fontsize=12, fontname="helv")
+            for i in range(3):
+                page.insert_text(
+                    (60, 260 + i * 30),
+                    f"فقرة قانونية رقم {i} في المستند",
+                    fontsize=12,
+                    fontname="helv",
+                )
+            doc.save(str(pdf))
+            doc.close()
+            with pymupdf.open(str(pdf)) as opened:
+                page = opened[0]
+                elements = elements_from_text_page(page, dpi=300)
+                self.assertGreaterEqual(
+                    sum(1 for e in elements if isinstance(e, Para)), 2
+                )
+                self.assertTrue(any(not isinstance(e, Para) for e in elements))
+                source = source_words(opened)
+
+            out = Path(tmp) / "out.docx"
+            build(elements, str(out))
+            result = measure(source, docx_words(out))
+            self.assertGreaterEqual(result["coverage"], 98.0)
+
+    def test_low_confidence_words_are_highlighted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "hl.docx"
+            build(
+                [
+                    Para(
+                        lines=[
+                            Line(
+                                text="مشكوك 2026",
+                                bbox=(0, 0, 40, 10),
+                                size_pt=12,
+                                confidence=12,
+                                low_words=["مشكوك"],
+                            )
+                        ]
+                    )
+                ],
+                str(out),
+            )
+            with zipfile.ZipFile(out) as zf:
+                root = etree.fromstring(zf.read("word/document.xml"))
+            highlights = root.findall(f".//{{{W_NS}}}highlight")
+            self.assertTrue(highlights)
+            self.assertEqual(highlights[0].get(f"{{{W_NS}}}val"), "yellow")
+            joined = "".join(t.text or "" for t in root.findall(f".//{{{W_NS}}}t"))
+            self.assertIn("2026", joined)
+
+
+class SchemaTests(unittest.TestCase):
+    def test_layout_output_has_no_known_invalid_markup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf, out = Path(tmp) / "in.pdf", Path(tmp) / "out.docx"
+            make_pdf(pdf, ["المحكمة قررت", "التاريخ 2026"])
+            build_layout(str(pdf), str(out), no_ocr=True)
+            with zipfile.ZipFile(out) as zf:
+                xml = zf.read("word/document.xml")
+        root = etree.fromstring(xml)
+        for ppr in root.findall(f".//{{{W_NS}}}pPr"):
+            self.assertIsNone(ppr.get(f"{{{W_NS}}}spacing"))
+            self.assertIsNone(ppr.find(f"{{{W_NS}}}noWrap"))
+
+    def test_schema_validation_when_xsd_available(self):
+        xsd = os.environ.get("DOCDESK_WML_XSD")
+        if not xsd or not Path(xsd).is_file():
+            self.skipTest("set DOCDESK_WML_XSD to validate against ECMA-376")
+        schema = etree.XMLSchema(etree.parse(xsd))
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf, out = Path(tmp) / "in.pdf", Path(tmp) / "out.docx"
+            make_pdf(pdf, ["المحكمة قررت", "التاريخ 2026"])
+            build_layout(str(pdf), str(out), no_ocr=True)
+            with zipfile.ZipFile(out) as zf:
+                root = etree.fromstring(zf.read("word/document.xml"))
+        self.assertTrue(schema.validate(root), str(schema.error_log))
+
+
+class OcrPathTests(unittest.TestCase):
+    def test_ocr_path_is_exercised_with_ground_truth(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "scan.pdf"
+            # Rendered text, then re-read through OCR with --force-ocr: this is
+            # a smoke test of the path, not a real-scan accuracy benchmark.
+            doc = pymupdf.open()
+            page = doc.new_page()
+            page.insert_text((60, 100), "THE COURT DECIDED 2026", fontsize=16, fontname="helv")
+            doc.save(str(pdf))
+            doc.close()
+            out = Path(tmp) / "o.docx"
+            args = build_parser().parse_args(
+                ["pdf2docx", str(pdf), "-o", str(out), "--force-ocr"]
+            )
+            code = _run(args)
+            report = json.loads(out.with_suffix(".report.json").read_text())
+        self.assertEqual(code, 0)
+        # Exact OCR digits are not asserted here; this proves the review
+        # report reads numbers back from the DOCX when there is no text layer.
+        self.assertTrue(report["numbers"])
+
+    def test_blank_scan_fails_instead_of_writing_empty_docx(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "blank.pdf"
+            out = Path(tmp) / "o.docx"
+            doc = pymupdf.open()
+            doc.new_page()
+            doc.save(str(pdf))
+            doc.close()
+            args = build_parser().parse_args(
+                ["pdf2docx", str(pdf), "-o", str(out), "--force-ocr"]
+            )
+            self.assertEqual(_run(args), 6)
+            self.assertFalse(out.exists())
+
+    def test_tessdata_discovery_honours_explicit_folder(self):
+        old = os.environ.get("TESSDATA_PREFIX")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "ara.traineddata").write_bytes(b"model")
+                self.assertEqual(_tessdata(tmp), tmp)
+                self.assertEqual(os.environ.get("TESSDATA_PREFIX"), tmp)
+        finally:
+            if old is None:
+                os.environ.pop("TESSDATA_PREFIX", None)
+            else:
+                os.environ["TESSDATA_PREFIX"] = old
+
+    def test_missing_language_fails_with_clean_error(self):
+        with self.assertRaises(OcrFailure) as caught:
+            require_languages(("no-such-language",))
+        self.assertIn("language data missing", str(caught.exception))
+
+
+class BenchmarkTests(unittest.TestCase):
+    def test_failed_page_scores_zero_and_empty_numbers_are_none(self):
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from benchmark_ocr import score_counts
+
+        empty = score_counts(Counter(), Counter(), Counter(), Counter())
+        self.assertEqual(empty["word_recall"], 0.0)
+        self.assertIsNone(empty["number_accuracy"])
+
+        failed = score_counts(
+            Counter({"المحكمة": 2, "2026": 1}),
+            Counter(),
+            Counter({"2026": 1}),
+            Counter(),
+        )
+        self.assertEqual(failed["word_recall"], 0.0)
+        self.assertEqual(failed["number_accuracy"], 0.0)
+        self.assertEqual(failed["missing_numbers"], ["2026"])
+
+
+if __name__ == "__main__":
+    unittest.main()

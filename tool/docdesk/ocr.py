@@ -1,0 +1,724 @@
+"""Page rendering, OCR, and layout reconstruction.
+
+The OCR engine returns words with boxes. We rebuild the page as a list of
+ordered elements (paragraphs and tables) so the DOCX writer can emit them
+in visual order.
+
+Two OCR passes are merged: `ara` is accurate for Arabic but hallucinates
+Latin text, while `ara+eng` reads Latin correctly and mangles some Arabic.
+Each word is taken from the pass that actually recognised its script.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import statistics
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Iterable
+
+import pymupdf
+import pytesseract
+from PIL import Image
+from pytesseract import Output
+
+from .pdftext import (
+    ARABIC_RE,
+    LETTER_RE,
+    clean_text,
+    mark_tokens,
+    normalise_token,
+    split_tokens,
+    strip_bidi,
+)
+
+
+class OcrFailure(Exception):
+    """A page produced no usable OCR output; callers must fail loudly."""
+
+# A word box measures the ink, not the em square: Arabic glyphs without
+# diacritics sit well inside the line height. Calibrated against 12 pt text
+# rendered at 300 dpi.
+GLYPH_HEIGHT_TO_PT = 1.25
+
+# Only sentence-final punctuation ends a paragraph. Arabic uses «،» and «؛»
+# freely at the end of a line, so they must not break the block.
+TERMINAL = ".؟!:"
+
+
+@dataclass
+class Line:
+    text: str
+    bbox: tuple[float, float, float, float]
+    size_pt: float
+    confidence: float | None = None
+    low_words: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Para:
+    lines: list[Line] = field(default_factory=list)
+
+    @property
+    def bbox(self) -> tuple[float, float, float, float]:
+        return union([ln.bbox for ln in self.lines])
+
+    @property
+    def text(self) -> str:
+        return " ".join(ln.text for ln in self.lines)
+
+    @property
+    def size_pt(self) -> float:
+        return statistics.median(ln.size_pt for ln in self.lines)
+
+
+@dataclass
+class Table:
+    rows: list[list[str]]
+    bbox: tuple[float, float, float, float]
+
+
+Element = Para | Table
+
+
+def union(boxes: Iterable[tuple[float, float, float, float]]):
+    boxes = list(boxes)
+    return (
+        min(b[0] for b in boxes),
+        min(b[1] for b in boxes),
+        max(b[2] for b in boxes),
+        max(b[3] for b in boxes),
+    )
+
+
+def _rtl(text: str) -> bool:
+    letters = LETTER_RE.findall(text)
+    if not letters:
+        return True
+    return len(ARABIC_RE.findall(text)) / len(letters) >= 0.5
+
+
+def render(page: pymupdf.Page, dpi: int) -> Image.Image:
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
+    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+
+def _center(w: dict) -> tuple[float, float]:
+    return ((w["x0"] + w["x1"]) / 2, (w["y0"] + w["y1"]) / 2)
+
+
+def _words(image: Image.Image, lang: str, psm: int, timeout: int = 180) -> list[dict]:
+    try:
+        data = pytesseract.image_to_data(
+            image,
+            lang=lang,
+            config=f"--psm {psm}",
+            output_type=Output.DICT,
+            timeout=timeout,
+        )
+    except pytesseract.TesseractError as exc:
+        raise OcrFailure(
+            f"Tesseract could not read the page ({exc}). "
+            "Check that the language models are installed and TESSDATA_PREFIX "
+            "points to a folder containing ara.traineddata."
+        ) from exc
+    words = []
+    for i, raw in enumerate(data["text"]):
+        text = strip_bidi((raw or "").strip())
+        if not text:
+            continue
+        try:
+            conf = float(data["conf"][i])
+        except (TypeError, ValueError):
+            conf = -1
+        x, y, w, h = (data[k][i] for k in ("left", "top", "width", "height"))
+        # Low-confidence words are kept, not dropped. The writer highlights
+        # them so a reviewer can see exactly where OCR is unsure.
+        words.append(
+            {
+                "text": text,
+                "x0": x,
+                "y0": y,
+                "x1": x + w,
+                "y1": y + h,
+                "confidence": conf,
+            }
+        )
+    return words
+
+
+@lru_cache(maxsize=1)
+def _available_languages() -> set[str]:
+    """Languages Tesseract actually reports, including system installations."""
+    try:
+        return set(pytesseract.get_languages(config=""))
+    except pytesseract.TesseractError:
+        return set()
+
+
+def _has_lang(name: str) -> bool:
+    prefix = os.environ.get("TESSDATA_PREFIX")
+    if prefix and (Path(prefix) / f"{name}.traineddata").exists():
+        return True
+    return name in _available_languages()
+
+
+def require_languages(langs: tuple[str, ...] = ("ara",)) -> None:
+    """Fail before conversion if a Tesseract model is missing."""
+    missing = [lang for lang in langs if not _has_lang(lang)]
+    if missing:
+        raise OcrFailure(
+            f"Tesseract language data missing: {', '.join(missing)}. "
+            "Set TESSDATA_PREFIX to a folder containing ara.traineddata or run "
+            "download-tessdata.sh."
+        )
+
+
+LATIN_TOKEN_RE = re.compile(r"^[A-Za-zÀ-ÿ0-9/().,\-]+$")
+LATIN_STOPWORDS = {
+    "de", "la", "le", "les", "las", "du", "des", "el", "il", "un", "une",
+    "et", "and", "the", "of", "in", "to", "for", "der", "die", "das",
+}
+
+
+def _credible_latin(text: str) -> bool:
+    """Reject the short function words and stray glyphs that the mixed pass
+    hallucinates in the middle of Arabic sentences."""
+    if not LATIN_TOKEN_RE.match(text):
+        return False
+    letters = [c for c in text if c.isalpha()]
+    if len(letters) < 2:
+        return False
+    if text.lower() in LATIN_STOPWORDS:
+        return False
+    if any(c.isdigit() for c in text) or any(c.isupper() for c in text):
+        return True
+    return len(letters) >= 3
+
+
+def _credible_arabic(text: str) -> bool:
+    return len(ARABIC_RE.findall(text)) >= 2
+
+
+def _merge_passes(primary: list[dict], secondary: list[dict]) -> list[dict]:
+    """Keep Arabic from `primary`, take Latin from `secondary`.
+
+    A single token in `primary` often covers a whole Latin run, because the
+    Arabic model reads parentheses and digits as one blob. Overlapping
+    secondary tokens are therefore collected and rejoined.
+
+    Tokens that only `secondary` saw are deliberately dropped: on Arabic text
+    that pass invents short Latin words ("Ll" for "أمّا"), and injecting them
+    corrupts otherwise correct sentences.
+    """
+    out = [dict(w) for w in primary]
+    groups: dict[int, list[dict]] = {}
+
+    for s in secondary:
+        sx, sy = _center(s)
+        best, best_d = None, None
+        for i, p in enumerate(primary):
+            px, py = _center(p)
+            d = abs(px - sx) + abs(py - sy)
+            if best_d is None or d < best_d:
+                best, best_d = i, d
+        tol = max(s["x1"] - s["x0"], s["y1"] - s["y0"]) * 0.75
+        if best is not None and best_d is not None and best_d <= tol:
+            groups.setdefault(best, []).append(s)
+
+    for idx, ws in groups.items():
+        p = primary[idx]
+        if len(ARABIC_RE.findall(p["text"])) > 1:
+            continue
+        # A pure number is almost certainly right. The Latin pass tends to
+        # swallow neighbouring table codes into it, so it may only take over
+        # when it found a real word (not a two-letter abbreviation).
+        if all(c.isdigit() or c in ".,/-" for c in p["text"]):
+            tokens = [w["text"] for w in ws if LATIN_TOKEN_RE.match(w["text"])]
+            if not any(len([c for c in t if c.isalpha()]) >= 3 for t in tokens):
+                continue
+        if not any(_credible_latin(w["text"]) for w in ws):
+            continue
+
+        # extend along the row so the rest of the Latin run is not cut off
+        h = p["y1"] - p["y0"]
+        lo, hi = min(w["x0"] for w in ws), max(w["x1"] for w in ws)
+        grown = True
+        while grown:
+            grown = False
+            for s in secondary:
+                if s in ws or not _credible_latin(s["text"]):
+                    continue
+                cy = (s["y0"] + s["y1"]) / 2
+                if not (p["y0"] - h * 0.5 <= cy <= p["y1"] + h * 0.5):
+                    continue
+                gap = max(lo - s["x1"], s["x0"] - hi, 0)
+                if gap <= h * 1.5:
+                    ws.append(s)
+                    lo, hi = min(lo, s["x0"]), max(hi, s["x1"])
+                    grown = True
+
+        ws.sort(key=lambda w: w["x0"])
+        text = " ".join(w["text"] for w in ws if LATIN_TOKEN_RE.match(w["text"]))
+        if text:
+            out[idx] = {**p, "text": text}
+
+    return out
+
+
+def _order_row(row: list[dict]) -> list[dict]:
+    """Put words in logical order.
+
+    An RTL line reads right-to-left, so it is sorted by descending x. A Latin
+    run embedded in it must keep its own left-to-right order, so contiguous
+    Latin-only tokens are reversed back.
+    """
+    sample = " ".join(w["text"] for w in row)
+    if not _rtl(sample):
+        return sorted(row, key=lambda w: w["x0"])
+
+    ordered = sorted(row, key=lambda w: -w["x0"])
+    out: list[dict] = []
+    i = 0
+    while i < len(ordered):
+        if not ARABIC_RE.search(ordered[i]["text"]):
+            j = i
+            while j < len(ordered) and not ARABIC_RE.search(ordered[j]["text"]):
+                j += 1
+            out.extend(reversed(ordered[i:j]))
+            i = j
+        else:
+            out.append(ordered[i])
+            i += 1
+    return out
+
+
+def _cluster_lines(words: list[dict], dpi: int) -> list[Line]:
+    if not words:
+        return []
+    heights = sorted(w["y1"] - w["y0"] for w in words)
+    h = heights[len(heights) // 2] or 10
+
+    rows: list[list[dict]] = []
+    for w in sorted(words, key=lambda w: _center(w)[1]):
+        cy = _center(w)[1]
+        if rows and abs(_center(rows[-1][0])[1] - cy) <= h * 0.55:
+            rows[-1].append(w)
+        else:
+            rows.append([w])
+
+    lines = []
+    for row in rows:
+        ordered = _order_row(row)
+        # Clean each token on its own. Cleaning the joined line collapses the
+        # space before punctuation (".docx", ".Word") and fuses two words into
+        # one, which silently breaks editable-word coverage.
+        text = " ".join(clean_text(w["text"]) for w in ordered)
+        box = union((w["x0"], w["y0"], w["x1"], w["y1"]) for w in row)
+        size = statistics.median(w["y1"] - w["y0"] for w in row) * 72 / dpi * GLYPH_HEIGHT_TO_PT
+        confs = [w.get("confidence", 100.0) for w in row]
+        lines.append(
+            Line(
+                text=text,
+                bbox=box,
+                size_pt=size,
+                confidence=min(confs) if confs else None,
+                low_words=[w["text"] for w in row if w.get("confidence", 100.0) < 30],
+            )
+        )
+    return lines
+
+
+def _paragraphs(lines: list[Line]) -> list[Para]:
+    paras: list[Para] = []
+    for line in lines:
+        if paras:
+            prev = paras[-1].lines[-1]
+            gap = line.bbox[1] - prev.bbox[3]
+            h = prev.bbox[3] - prev.bbox[1]
+            # Compare against the whole block: a line made only of digits has
+            # a much shorter ink box than a line of Arabic letters.
+            block_size = statistics.median(ln.size_pt for ln in paras[-1].lines)
+            same_size = abs(block_size - line.size_pt) <= 3.0
+            if same_size and gap <= h * 1.5 and not prev.text.rstrip().endswith(
+                tuple(TERMINAL)
+            ):
+                paras[-1].lines.append(line)
+                continue
+        paras.append(Para(lines=[line]))
+    return paras
+
+
+def _page_tables(page: pymupdf.Page, dpi: int) -> list[tuple[tuple, int, int, list]]:
+    """Return (bbox, rows, cols, cells) for plausible tables only.
+
+    PyMuPDF reports rectangles in PDF points; OCR words are in image pixels.
+    Both use a top-left origin, so only scaling is needed.
+    """
+    try:
+        found = page.find_tables()
+    except Exception:
+        return []
+    scale = dpi / 72.0
+
+    def to_px(rect):
+        return tuple(v * scale for v in rect)
+
+    out = []
+    page_area = (page.rect.width * scale) * (page.rect.height * scale)
+    for table in found.tables:
+        try:
+            rows, cols = table.row_count, table.col_count
+            cells = [to_px(c) if c else None for c in table.cells]
+        except Exception:
+            continue
+        if rows < 2 or cols < 2 or len(cells) < rows * cols:
+            continue
+        bbox = to_px(table.bbox)
+        area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+        if page_area and area / page_area > 0.92:
+            continue
+        out.append((bbox, rows, cols, cells))
+    return out
+
+
+def _line_centers(mask, axis: int, span: float, min_frac: float = 0.55):
+    """Centres of rows/columns that contain a long continuous dark run.
+
+    `mask` is a 2-D boolean array, `axis` selects rows (0) or columns (1).
+    A table rule is a run of dark pixels covering at least `min_frac` of
+    `span` pixels, which text lines never do.
+    """
+    import numpy as np
+
+    arr = mask if axis == 0 else mask.T
+    hits = []
+    for i, row in enumerate(arr):
+        whites = np.flatnonzero(~row)
+        if whites.size == 0:
+            run = row.size
+        else:
+            edges = np.concatenate(([-1], whites, [row.size]))
+            run = int(np.diff(edges).max()) - 1
+        if run >= span * min_frac:
+            hits.append(i)
+
+    # collapse adjacent rows into one band
+    bands: list[list[int]] = []
+    for i in hits:
+        if bands and i - bands[-1][-1] <= 3:
+            bands[-1].append(i)
+        else:
+            bands.append([i])
+    return [sum(b) / len(b) for b in bands]
+
+
+def _image_tables(image) -> list[tuple[tuple, int, int, list]]:
+    """Detect ruled tables in a rendered page.
+
+    Scanned pages have no vector lines, so PyMuPDF finds nothing there. The
+    rules are visible in the pixels, though, so the grid is rebuilt from long
+    dark runs and each cell gets a rectangle.
+    """
+    import numpy as np
+
+    gray = np.asarray(image.convert("L"))
+    h, w = gray.shape
+    dark = gray < 170
+
+    # horizontal rules span a good part of the page width
+    ys = _line_centers(dark, 0, w, 0.30)
+    if len(ys) < 2:
+        return []
+
+    y0, y1 = int(round(ys[0])), int(round(ys[-1]))
+    band = dark[max(0, y0) : y1 + 1, :]
+    if band.shape[0] < 12:
+        return []
+
+    # vertical rules must run through the whole band
+    xs = _line_centers(band, 1, band.shape[0], 0.70)
+    if len(xs) < 2 or xs[-1] - xs[0] < 0.30 * w:
+        return []
+
+    # every horizontal rule must actually span the vertical ones
+    left, right = int(round(xs[0])), int(round(xs[-1]))
+    seg = dark[y0 : y1 + 1, left : right + 1]
+    if seg.size == 0:
+        return []
+    cover = [
+        seg[min(max(int(round(y)) - y0, 0), seg.shape[0] - 1)].mean() for y in ys
+    ]
+    if float(np.median(cover)) < 0.85:
+        return []
+
+    bbox = (xs[0], ys[0], xs[-1], ys[-1])
+    area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+    if area <= 0 or area / (w * h) > 0.85 or area / (w * h) < 0.01:
+        return []
+
+    rows, cols = len(ys) - 1, len(xs) - 1
+    if rows < 2 or cols < 2:
+        return []
+
+    cells = [
+        (xs[c], ys[r], xs[c + 1], ys[r + 1])
+        for r in range(rows)
+        for c in range(cols)
+    ]
+    return [(bbox, rows, cols, cells)]
+
+
+def _cell_grid(cells: list, rows: int, cols: int) -> dict[tuple[int, int], tuple]:
+    """Map (row, col) -> cell rect.
+
+    PyMuPDF returns cells in column-major order, so positions are derived
+    from the geometry rather than from the list index.
+    """
+    xs = sorted({round(c[0], 1) for c in cells if c})
+    ys = sorted({round(c[1], 1) for c in cells if c})
+    grid: dict[tuple[int, int], tuple] = {}
+    for cell in cells:
+        if not cell:
+            continue
+        try:
+            col = xs.index(round(cell[0], 1))
+            row = ys.index(round(cell[1], 1))
+        except ValueError:
+            continue
+        if row < rows and col < cols:
+            grid[(row, col)] = cell
+    return grid
+
+
+def _in(bbox, x, y) -> bool:
+    return bbox[0] <= x <= bbox[2] and bbox[1] <= y <= bbox[3]
+
+
+def _cell_order(text: str) -> str:
+    """Put an Arabic label before a Latin code inside a table cell.
+
+    Cell OCR often returns "CE/2004/35 توجيه" (visual order) where the logical
+    order is "توجيه CE/2004/35".
+    """
+    text = strip_bidi(text)
+    if not ARABIC_RE.search(text) or not re.search(r"[A-Za-z]", text):
+        return text
+    m = ARABIC_RE.search(text)
+    if m.start() == 0:
+        return text
+    arabic_part = text[m.start():].strip()
+    latin_part = text[: m.start()].strip()
+    return f"{arabic_part} {latin_part}".strip()
+
+
+def ocr_page(
+    page: pymupdf.Page,
+    dpi: int = 300,
+    lang: str = "ara",
+    psm: int = 3,
+    mixed: bool = True,
+    timeout: int = 180,
+) -> list[Element]:
+    image = render(page, dpi)
+    words = _words(image, lang, psm, timeout=timeout)
+    if mixed and lang == "ara" and _has_lang("eng"):
+        words = _merge_passes(
+            words, _words(image, "ara+eng", psm, timeout=timeout)
+        )
+    if not words:
+        raise OcrFailure("OCR produced no words; refusing to write an empty page")
+
+    tables_meta = _page_tables(page, dpi)
+    if not tables_meta:
+        tables_meta = _image_tables(image)
+    table_words: dict[int, list[dict]] = {i: [] for i in range(len(tables_meta))}
+    free: list[dict] = []
+
+    for w in words:
+        cx, cy = _center(w)
+        for idx, (bbox, *_rest) in enumerate(tables_meta):
+            if _in(bbox, cx, cy):
+                table_words[idx].append(w)
+                break
+        else:
+            free.append(w)
+
+    elements: list[Element] = list(_paragraphs(_cluster_lines(free, dpi)))
+
+    for idx, (bbox, rows, cols, cells) in enumerate(tables_meta):
+        grid = [["" for _ in range(cols)] for _ in range(rows)]
+        cell_of = _cell_grid(cells, rows, cols)
+        buckets: dict[tuple[int, int], list[dict]] = {}
+        for w in table_words[idx]:
+            cx, cy = _center(w)
+            best, best_d = None, None
+            for (r, c), cell in cell_of.items():
+                if _in(cell, cx, cy):
+                    best = (r, c)
+                    break
+                d = min(abs(cx - cell[0]), abs(cx - cell[2])) + min(
+                    abs(cy - cell[1]), abs(cy - cell[3])
+                )
+                if best_d is None or d < best_d:
+                    best, best_d = (r, c), d
+            if best:
+                buckets.setdefault(best, []).append(w)
+        for (r, c), ws in buckets.items():
+            ws.sort(key=lambda w: -w["x0"])
+            grid[r][c] = _cell_order(clean_text(" ".join(w["text"] for w in ws)))
+
+        # Cells are small and isolated, and page-level OCR tends to drop their
+        # short contents (a number, a lone code). Every cell is re-read from a
+        # tight crop; the crop wins when it is non-empty and the page pass had
+        # nothing, or when it recovered Latin characters the page pass lost.
+        lang_cell = "ara+eng" if _has_lang("eng") else lang
+        for (r, c), cell in cell_of.items():
+            pad = 2
+            crop = image.crop(
+                (cell[0] + pad, cell[1] + pad, cell[2] - pad, cell[3] - pad)
+            )
+            if crop.width < 10 or crop.height < 8:
+                continue
+            text = clean_text(
+                pytesseract.image_to_string(
+                    crop, lang=lang_cell, config="--psm 7", timeout=timeout
+                )
+            )
+            if not (len(ARABIC_RE.findall(text)) or LATIN_TOKEN_RE.match(text)):
+                continue
+            current = grid[r][c]
+            latin_missing = re.search(r"[A-Za-z]", text) and not re.search(
+                r"[A-Za-z]", current
+            )
+            if not current.strip() or latin_missing:
+                grid[r][c] = _cell_order(text)
+
+        elements.append(Table(rows=grid, bbox=bbox))
+
+    elements.sort(key=lambda e: (e.bbox[1], e.bbox[0]))
+    return elements
+
+
+def low_confidence_words(elements: list[Element]) -> list[dict]:
+    """Words the reviewer must check, collected from highlighted OCR lines."""
+    report: list[dict] = []
+    for el in elements:
+        if isinstance(el, Para):
+            for line in el.lines:
+                for word in line.low_words:
+                    report.append(
+                        {
+                            "word": word,
+                            "confidence": round(line.confidence or 0.0, 1),
+                            "bbox": [round(v, 1) for v in line.bbox],
+                        }
+                    )
+    return report
+
+
+def _faint_regions(page: pymupdf.Page):
+    """Faint text traces as (box in PDF points, set of whole-word tokens)."""
+    # Imported lazily: layout imports this module at import time.
+    from .layout import FAINT_OPACITY, _traces
+
+    regions = []
+    for rect, opacity, text in _traces(page):
+        if opacity >= FAINT_OPACITY:
+            continue
+        marks = mark_tokens(text)
+        if marks:
+            regions.append((rect, marks))
+    return regions
+
+
+def _is_faint_word(bbox, text: str, faint) -> bool:
+    """Only drop a word inside a faint box that is a whole word of that trace.
+
+    The old 70%-letter-overlap rule deleted real content such as مدني and
+    وأربعين on the court judgment, because their letters occur in the
+    watermark. Position + whole-token match is exact enough to avoid that.
+    """
+    keys = {normalise_token(t) for t in split_tokens([text])}
+    keys.discard("")
+    if not keys:
+        return False
+    cx, cy = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
+    for rect, marks in faint:
+        # The whole word must be watermark text. Intersecting let a normal line
+        # containing one "نموذج" be dropped along with the faint mark.
+        if rect.x0 <= cx <= rect.x1 and rect.y0 <= cy <= rect.y1 and keys <= marks:
+            return True
+    return False
+
+
+def elements_from_text_page(
+    page: pymupdf.Page, dpi: int = 300, faint=None
+) -> list[Element]:
+    """Build flowing paragraphs and tables from a *digital* text layer.
+
+    Text mode used to turn every text page into one flat paragraph with no
+    table structure. It now reuses the same clustering and table reconstruction
+    as OCR, but feeds it the PDF's own words instead of Tesseract words.
+    """
+    scale = dpi / 72.0
+    if faint is None:
+        faint = _faint_regions(page)
+    words: list[dict] = []
+    # Start from PDF *words*, not spans. A single span can contain an Arabic
+    # word and an email address with no space character, while word extraction
+    # correctly separates them by their glyph gaps. Span-based reconstruction
+    # silently fused those tokens and broke editable-word coverage.
+    for x0, y0, x1, y1, raw, *_ in page.get_text("words"):
+        text = clean_text(raw)
+        if not text.strip() or _is_faint_word((x0, y0, x1, y1), raw, faint):
+            continue
+        words.append(
+            {
+                "text": text,
+                "x0": x0 * scale,
+                "y0": y0 * scale,
+                "x1": x1 * scale,
+                "y1": y1 * scale,
+                "confidence": 100.0,
+            }
+        )
+    if not words:
+        return []
+
+    tables_meta = _page_tables(page, dpi)
+    table_words: dict[int, list[dict]] = {i: [] for i in range(len(tables_meta))}
+    free: list[dict] = []
+    for word in words:
+        cx, cy = _center(word)
+        for idx, (bbox, *_rest) in enumerate(tables_meta):
+            if _in(bbox, cx, cy):
+                table_words[idx].append(word)
+                break
+        else:
+            free.append(word)
+
+    elements: list[Element] = list(_paragraphs(_cluster_lines(free, dpi)))
+
+    for idx, (bbox, rows, cols, cells) in enumerate(tables_meta):
+        grid = [["" for _ in range(cols)] for _ in range(rows)]
+        cell_of = _cell_grid(cells, rows, cols)
+        buckets: dict[tuple[int, int], list[dict]] = {}
+        for word in table_words[idx]:
+            cx, cy = _center(word)
+            best = None
+            for key, cell in cell_of.items():
+                if _in(cell, cx, cy):
+                    best = key
+                    break
+            if best:
+                buckets.setdefault(best, []).append(word)
+        for (r, c), bucket in buckets.items():
+            bucket.sort(key=lambda w: -w["x0"])
+            grid[r][c] = _cell_order(" ".join(clean_text(w["text"]) for w in bucket))
+        elements.append(Table(rows=grid, bbox=bbox))
+
+    elements.sort(key=lambda e: (e.bbox[1], e.bbox[0]))
+    return elements

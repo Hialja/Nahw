@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>نحو — فاتورة</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Amiri:wght@700&family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root{--ink:#17211f;--muted:#5b6b67;--teal:#0f6b5c;--line:#dbe4e0;--sand:#f8f3e9}
+  *{box-sizing:border-box}
+  body{margin:0;background:#e9eeec;font-family:'Cairo',system-ui,sans-serif;color:var(--ink)}
+  .page{width:210mm;min-height:297mm;margin:0 auto;background:#fff;padding:18mm 16mm;display:flex;flex-direction:column}
+  .top{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid var(--teal);padding-bottom:10px}
+  .brand{display:flex;align-items:center;gap:10px}
+  .mark{width:40px;height:40px;border-radius:11px;background:var(--teal);color:#fff;display:flex;align-items:center;justify-content:center;font-family:'Amiri',serif;font-size:22px}
+  .brand h1{margin:0;font-family:'Amiri',serif;font-size:24px;line-height:1}
+  .brand p{margin:4px 0 0;font-size:9px;color:var(--muted)}
+  .doc{text-align:left}
+  .doc h2{margin:0;font-size:18px;color:var(--teal)}
+  .doc p{margin:3px 0 0;font-size:10px;color:var(--muted)}
+  .meta{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}
+  .box{background:var(--sand);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font-size:10px;line-height:1.8}
+  .box b{display:block;color:var(--teal);font-size:9px;margin-bottom:2px}
+  table{width:100%;border-collapse:collapse;font-size:10.5px;margin-top:6px}
+  th{background:var(--teal);color:#fff;text-align:right;padding:7px 8px;font-weight:700}
+  td{padding:8px;border-bottom:1px solid var(--line);vertical-align:top}
+  .num{text-align:left;white-space:nowrap}
+  .totals{margin-top:12px;margin-right:auto;width:55%}
+  .row{display:flex;justify-content:space-between;padding:5px 0;font-size:11px;border-bottom:1px dashed var(--line)}
+  .row.total{border-bottom:none;font-size:14px;font-weight:800;color:var(--teal);padding-top:8px}
+  .pay{margin-top:16px;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:10px;line-height:1.9}
+  .pay h3{margin:0 0 4px;font-size:11px;color:var(--teal)}
+  .foot{margin-top:auto;border-top:1px solid var(--line);padding-top:8px;font-size:9px;color:var(--muted);display:flex;justify-content:space-between;gap:10px}
+  @page{size:A4;margin:0}
+  @media print{body{background:#fff}.page{margin:0}}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="top">
+    <div class="brand">
+      <div class="mark">ن</div>
+      <div>
+        <h1>نحو</h1>
+        <p>تحويل ملفات PDF العربية إلى Word وتنظيف ملفات Word</p>
+      </div>
+    </div>
+    <div class="doc">
+      <h2>فاتورة</h2>
+      <p>رقم: [NAHW-2026-001]</p>
+      <p>التاريخ: [2026-01-01]</p>
+      <p>الاستحقاق: [2026-01-08]</p>
+    </div>
+  </div>
+
+  <div class="meta">
+    <div class="box">
+      <b>من</b>
+      نحو — خدمات المستندات العربية<br>
+      [العنوان، تونس]<br>
+      <span dir="ltr">haljazairi24@gmail.com</span> · <span dir="ltr">+216 56 636 213</span><br>
+    </div>
+    <div class="box">
+      <b>إلى</b>
+      [اسم المكتب]<br>
+      [العنوان]<br>
+      [البريد] · [الهاتف]
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>الوصف</th><th>الكمية</th><th>السعر</th><th>المجموع</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>تحويل PDF ← Word — 100 صفحة، مراجعة يدوية قبل التسليم</td>
+        <td class="num">1</td>
+        <td class="num">100.00 د.ت</td>
+        <td class="num">100.00 د.ت</td>
+      </tr>
+      <tr>
+        <td>اشتراك شهري — 300 صفحة، أولوية 24 ساعة</td>
+        <td class="num">1</td>
+        <td class="num">250.00 د.ت</td>
+        <td class="num">250.00 د.ت</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="totals">
+    <div class="row"><span>المجموع الفرعي</span><span>350.00 د.ت</span></div>
+    <div class="row"><span>الخصم</span><span>0.00 د.ت</span></div>
+    <div class="row total"><span>الإجمالي</span><span>350.00 د.ت</span></div>
+  </div>
+
+  <div class="pay">
+    <h3>طرق الدفع</h3>
+    <b>تحويل بنكي:</b> [اسم البنك] · [RIB] · [اسم صاحب الحساب]<br>
+    <b>USDT (TRC20):</b> [عنوان المحفظة]<br>
+    <b>Binance Pay:</b> [المعرّف]<br>
+    <b>D17:</b> [رقم الهاتف المرتبط]
+  </div>
+
+  <div class="foot">
+    <span>شكراً لثقتكم. لأي استفسار: <span dir="ltr">haljazairi24@gmail.com</span> · <span dir="ltr">+216 56 636 213</span></span>
+    <span>نحو · تحويل وتنظيف المستندات العربية</span>
+  </div>
+</div>
+</body>
+</html>
