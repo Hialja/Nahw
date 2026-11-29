@@ -304,6 +304,34 @@ def _char_class(ch: str) -> str | None:
     return None
 
 
+_NUMBER_SEPARATORS = frozenset({"/", ".", "-", ":", ",", "%"})
+
+
+def _merge_number_runs(segments):
+    """Keep digit/Latin groups joined by separators in their original order.
+
+    Sorting every segment by x reverses `18642/2026` into `2026/18642`: the
+    slash is a neutral segment and the two digit runs are sorted independently.
+    A number group must be one run before the directional ordering happens.
+    """
+    merged: list[tuple[str, float, str | None]] = []
+    i = 0
+    while i < len(segments):
+        text, right, klass = segments[i]
+        while (
+            i + 2 < len(segments)
+            and segments[i + 1][2] is None
+            and segments[i + 1][0] in _NUMBER_SEPARATORS
+            and segments[i + 2][2] == "ltr"
+        ):
+            text += segments[i + 1][0] + segments[i + 2][0]
+            right = max(right, segments[i + 2][1])
+            i += 2
+        merged.append((text, right, klass))
+        i += 1
+    return merged
+
+
 def _logical_mixed(chars, rtl: bool = True) -> str:
     """Rebuild one logical-order string from a visual-order mixed span."""
     segments: list[tuple[str, float, str | None]] = []
@@ -327,6 +355,7 @@ def _logical_mixed(chars, rtl: bool = True) -> str:
             right = max(right, x1)
     if current:
         segments.append(("".join(current), right, current_class))
+    segments = _merge_number_runs(segments)
     # RTL paragraphs run right-to-left; a mostly Latin span stays in the PDF's
     # visual order so its words are not reversed.
     segments.sort(key=lambda item: -item[1] if rtl else item[1])

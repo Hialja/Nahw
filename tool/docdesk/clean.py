@@ -31,8 +31,8 @@ def _fix_run(run, font: str):
     if rFonts is None:
         rFonts = OxmlElement("w:rFonts")
         rPr.insert(0, rFonts)
-    # w:cs duplicates dotted glyphs in LibreOffice's PDF export.
-    for attr in ("w:ascii", "w:hAnsi"):
+    # Keep w:cs so Word uses the Arabic font on edited runs.
+    for attr in ("w:ascii", "w:hAnsi", "w:cs"):
         rFonts.set(qn(attr), font)
     _flag(rPr, "w:rtl")
     if run.font.size is not None:

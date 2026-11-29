@@ -89,8 +89,8 @@ def _rtl_run(run, font: str, size_pt: float, bold: bool = False,
     if rFonts is None:
         rFonts = OxmlElement("w:rFonts")
         rPr.insert(0, rFonts)
-    # w:cs makes LibreOffice's PDF export duplicate dotted Arabic glyphs.
-    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia"):
+    # Word needs w:cs to use the Arabic font; see drawing.py for the tradeoff.
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
         rFonts.set(qn(attr), font)
     szCs = OxmlElement("w:szCs")
     szCs.set(qn("w:val"), str(int(round(size_pt * 2))))
@@ -115,9 +115,8 @@ def _setup(doc: Document, font: str):
     if rFonts is None:
         rFonts = OxmlElement("w:rFonts")
         rPr.insert(0, rFonts)
-    # The Normal style must not declare w:cs either; it would reintroduce the
-    # doubled-glyph PDF export bug for any run that inherits this font.
-    for attr in ("w:ascii", "w:hAnsi"):
+    # Inherit the same complex-script font in the document defaults too.
+    for attr in ("w:ascii", "w:hAnsi", "w:cs"):
         rFonts.set(qn(attr), font)
 
 

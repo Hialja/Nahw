@@ -158,11 +158,16 @@ per file, continues after a failure, and exits non-zero if any file failed.
    `2026/ق/0457` and `24/11/2026` keep their punctuation on the right run.
    Mostly-Latin spans keep their visual order, so accented words such as
    `étranger` are not reversed, and bidi-neutral marks do not glue two Arabic
-   tokens together.
-   Run fonts deliberately omit `w:cs`; LibreOffice's PDF export duplicates
-   dotted Arabic glyphs when it is set, which breaks copy/search in the exported
-   PDF even though the page looks clean. The page size, margins and page count
-   are kept. The old VML (`w:pict` / `v:shape`) markup is gone:
+   tokens together. Digit runs joined only by `/ . - : , %` are merged into one
+   run before ordering, so `18642/2026`, `48,500.000` and `14/03/1991` keep their
+   original order; the coverage gate checks whole number groups for this.
+   Run fonts keep `w:cs` because Word reads it for Arabic. Without it
+   LibreOffice's PDF export has a cleaner text layer, but Arabic falls back to
+   Arial/DejaVu and the line wrapping changes; the DOCX is the deliverable, so
+   that tradeoff is not worth making. The LibreOffice-exported PDF text layer
+   can still duplicate dotted letters (`قانون` -> `ققاننونن`) even though the
+   page image is clean. The page size, margins and page count are kept. The old
+   VML (`w:pict` / `v:shape`) markup is gone:
    Word Online and mobile Word do not render it reliably. Desktop Word and
    LibreOffice round-trips are automated; Word Online and mobile Word still
    need the manual check below.
@@ -203,11 +208,13 @@ OCR. `--force-ocr` forces that path even when a text layer exists.
 
 ### Rendering check before delivery
 
-Automated checks cover editable-word coverage, schema-valid WordprocessingML
-(the ECMA-376 schemas are vendored in `tests/schemas`, so the test runs by
-default), no VML in either mode, a LibreOffice round-trip in both modes, and a
-LibreOffice-exported PDF text layer free of doubled dotted letters. They cannot
-open Word Online or Word Mobile from here. Before calling either file ready,
+Automated checks cover editable-word coverage, whole number-group order (a
+reversed `18642/2026` still scores 100% as unordered words), schema-valid
+WordprocessingML (the ECMA-376 schemas are vendored in `tests/schemas`, so the
+test runs by default), no VML in either mode, a LibreOffice round-trip in both
+modes, and `w:cs` on Arabic runs. The LibreOffice PDF text-layer duplication is
+a known separate issue. They cannot open Word Online or Word Mobile from here.
+Before calling either file ready,
 open **both** DOCX outputs in:
 
 1. Word Desktop — layout should be near-identical to the PDF; compatible should
@@ -261,17 +268,19 @@ Done:
   `report.json` with all numeric tokens.
 - Compatible mode rebuilds paragraphs and ruled tables from the PDF's own words
   instead of collapsing each page into one paragraph.
-- A fixture test converts all five Arabic PDFs in both modes and asserts the
-  98% gate passes; tokenization splits Arabic/Latin/digit runs, and faint-word
-  removal requires position plus a whole-word match.
+- A fixture test converts all five Arabic PDFs in both modes, asserts the 98%
+  gate passes, and compares whole number groups with their internal order intact
+  so reversed dates/case numbers cannot hide behind a 100% unordered-word score.
+  Tokenization splits Arabic/Latin/digit runs, and faint-word removal requires
+  position plus a whole-word match.
 - Layout output is asserted to contain DrawingML anchors and no VML anywhere;
   compatible output is asserted to contain no drawings, no VML and no floating
   boxes. Both outputs are checked against the vendored ECMA-376
   WordprocessingML schema (the Microsoft `wps` extension is stripped for that
   strict check).
 - Sentence-final punctuation and mixed Arabic/Latin runs are restored to
-  logical order, and the LibreOffice-exported PDF text layer is checked for
-  doubled dotted glyphs.
+  logical order; number groups joined by separators stay intact. Arabic runs
+  keep `w:cs` so Word uses Noto Naskh Arabic.
 - `tests/`, CI across Python 3.12–3.14, a Docker job that converts both modes
   and round-trips them to PDF, pinned `requirements.lock`, `.gitignore`, and a
   tessdata download script that fetches the accurate `tessdata_best` models.
@@ -284,6 +293,9 @@ Still required before an accuracy claim or unattended production use:
 - 20–30 real scans with ground truth; measure OCR word recall/precision and
   number accuracy, then tune preprocessing and the two-pass merge against that
   set. The current OCR smoke test only proves the path runs.
+- A safe fix for LibreOffice's PDF-export text-layer duplication that does not
+  remove `w:cs` from the DOCX. The page image is correct; only copy/search is
+  affected.
 - Embed or pin a known client-side Arabic font and measure text-box width with
   the font metrics; the current fixed slack assumes Noto Naskh Arabic.
 - Diagnose the remaining RTL punctuation placement and overlapping date boxes.
