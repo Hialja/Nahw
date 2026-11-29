@@ -104,7 +104,11 @@ def _text_paragraph(text: str, size: float, bold: bool, italic: bool,
     run = etree.SubElement(para, f"{{{W}}}r")
     rpr = etree.SubElement(run, f"{{{W}}}rPr")
     rfonts = etree.SubElement(rpr, f"{{{W}}}rFonts")
-    for attr in ("ascii", "hAnsi", "cs", "eastAsia"):
+    # Do not set w:cs here. LibreOffice exports Arabic runs with a w:cs font
+    # as doubled dotted glyphs (قانون -> ققاننونن), which corrupts the PDF
+    # text layer even though the page looks clean. ascii/hAnsi are enough for
+    # Word/LibreOffice to pick the same complex-script font.
+    for attr in ("ascii", "hAnsi", "eastAsia"):
         rfonts.set(qn(f"w:{attr}"), font)
     if bold:
         etree.SubElement(rpr, f"{{{W}}}b")

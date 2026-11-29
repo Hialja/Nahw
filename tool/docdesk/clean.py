@@ -31,7 +31,8 @@ def _fix_run(run, font: str):
     if rFonts is None:
         rFonts = OxmlElement("w:rFonts")
         rPr.insert(0, rFonts)
-    for attr in ("w:ascii", "w:hAnsi", "w:cs"):
+    # w:cs duplicates dotted glyphs in LibreOffice's PDF export.
+    for attr in ("w:ascii", "w:hAnsi"):
         rFonts.set(qn(attr), font)
     _flag(rPr, "w:rtl")
     if run.font.size is not None:

@@ -44,6 +44,8 @@ def _arabic_ratio(text: str) -> float:
 def _textbox(para, text, x0, y0, x1, y1, size, bold, italic, color, font,
              highlight=False):
     rtl = _arabic_ratio(text) >= 0.5
+    if rtl:
+        text = _logical_rtl(text)
     # Latin runs need more spare width in Word (accented characters are wider);
     # wide Arabic boxes wrap and double up in LibreOffice, so keep those tight.
     width = max(x1 - x0 + (40.0 if rtl else 160.0), 60.0)
@@ -266,6 +268,22 @@ def _faint_regions(page):
     return regions
 
 
+# PDF text streams store an Arabic line in visual (left-to-right) run order,
+# but each run's characters are already in logical order. Sentence-final
+# punctuation therefore arrives before the sentence. Word's bidi renderer can
+# only fix it if we move that punctuation back to the end of the logical text.
+_TRAILING_IN_PDF = ".\u060c\u061b\u061f!:"
+
+
+def _logical_rtl(text: str) -> str:
+    """Move leading PDF punctuation to the end of an RTL string."""
+    s = text.lstrip()
+    n = 0
+    while n < len(s) and s[n] in _TRAILING_IN_PDF:
+        n += 1
+    return text if n == 0 or n == len(s) else s[n:].rstrip() + s[:n]
+
+
 def _is_mixed(text: str) -> bool:
     """True when a span mixes Arabic with digits/Latin or has parentheses."""
     has_arabic = bool(ARABIC_RE.search(text))
@@ -273,28 +291,55 @@ def _is_mixed(text: str) -> bool:
     return has_arabic and (has_other or "(" in text or ")" in text)
 
 
-def _runs(chars):
-    """Split PDF characters into directional runs with their own boxes."""
-    current = []
+def _char_class(ch: str) -> str | None:
+    if ARABIC_RE.search(ch):
+        return "rtl"
+    # Accented French letters belong to the same LTR run as plain ASCII.
+    # Treating them as punctuation reversed words such as "étranger".
+    if ch.isalpha() or ch.isdigit():
+        return "ltr"
+    # Spaces, slashes, colons and dashes are their own segments. Their x
+    # position decides which side of the line they belong to; attaching them
+    # to a neighbouring run is what put ":" and "/" on the wrong run.
+    return None
+
+
+def _logical_mixed(chars, rtl: bool = True) -> str:
+    """Rebuild one logical-order string from a visual-order mixed span."""
+    segments: list[tuple[str, float, str | None]] = []
+    current: list[str] = []
+    current_class: str | None = None
+    right = float("-inf")
     for c in chars:
-        ch = unicodedata.normalize("NFKC", c["c"])
-        if ch in "()":
-            if current:
-                yield current
-                current = []
-            yield [c]
+        ch = unicodedata.normalize("NFKC", strip_bidi(c["c"]))
+        if not ch:
             continue
-        arabic = bool(ARABIC_RE.search(ch))
-        other = ch.isdigit() or (ch.isascii() and ch.isalpha())
-        klass = "rtl" if arabic else ("ltr" if other else None)
-        if klass is None and current:
-            klass = current[0][1]
-        if current and klass != current[0][1]:
-            yield current
-            current = []
-        current.append((c, klass))
+        klass = _char_class(ch)
+        x1 = float(c["bbox"][2])
+        # Punctuation is never merged: two slashes can sit on opposite sides
+        # of an Arabic character even when the PDF stream stores them adjacently.
+        if klass is None or klass != current_class:
+            if current:
+                segments.append(("".join(current), right, current_class))
+            current, current_class, right = [ch], klass, x1
+        else:
+            current.append(ch)
+            right = max(right, x1)
     if current:
-        yield current
+        segments.append(("".join(current), right, current_class))
+    # RTL paragraphs run right-to-left; a mostly Latin span stays in the PDF's
+    # visual order so its words are not reversed.
+    segments.sort(key=lambda item: -item[1] if rtl else item[1])
+    parts: list[str] = []
+    previous_rtl = False
+    for text, _, klass in segments:
+        # Two Arabic runs separated by a bidi-neutral mark in the PDF must not
+        # become one token (e.g. البند + ( + المطلوب).
+        if previous_rtl and klass == "rtl" and text and not text[0].isspace():
+            parts.append(" ")
+        parts.append(text)
+        previous_rtl = klass == "rtl"
+    return "".join(parts)
 
 
 def _text_spans(para, page, font, traces):
@@ -321,17 +366,12 @@ def _text_spans(para, page, font, traces):
                              italic, span["color"], font)
                     count += 1
                     continue
-                for run in _runs(span["chars"]):
-                    run_chars = [item[0] if isinstance(item, tuple) and len(item) == 2 else item
-                                 for item in run]
-                    rtext = unicodedata.normalize("NFKC", "".join(c["c"] for c in run_chars))
-                    if not rtext.strip():
-                        continue
-                    x0 = min(c["bbox"][0] for c in run_chars)
-                    y0 = min(c["bbox"][1] for c in run_chars)
-                    x1 = max(c["bbox"][2] for c in run_chars)
-                    y1 = max(c["bbox"][3] for c in run_chars)
-                    _textbox(para, rtext, x0, y0, x1, y1, span["size"], bold,
+                # Dates, case numbers and amounts must stay in one box. Separate
+                # directional boxes stop bidi from placing ":" and "/" correctly
+                # and made the Arabic run overlap the digits.
+                mixed = _logical_mixed(chars, rtl=_arabic_ratio(text) >= 0.5)
+                if mixed.strip():
+                    _textbox(para, mixed, *span["bbox"], span["size"], bold,
                              italic, span["color"], font)
                     count += 1
     return count

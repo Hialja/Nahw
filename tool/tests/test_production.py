@@ -14,6 +14,7 @@ import json
 import os
 from copy import deepcopy
 import shutil
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -21,12 +22,19 @@ from collections import Counter
 from pathlib import Path
 
 import pymupdf
+from docx.oxml.ns import qn
 from lxml import etree
 
 from docdesk.cli import CliError, _open, _tessdata, build_parser
 from docdesk.coverage import docx_words, measure, normalise, source_words
 from docdesk.docxbuild import build
-from docdesk.layout import FAINT_OPACITY, _trace_opacity, build_layout
+from docdesk.layout import (
+    FAINT_OPACITY,
+    _logical_mixed,
+    _logical_rtl,
+    _trace_opacity,
+    build_layout,
+)
 from docdesk.ocr import OcrFailure, Line, Para, elements_from_text_page, require_languages
 from docdesk.pdftext import mark_tokens, split_tokens
 
@@ -198,6 +206,107 @@ class RenderModeTests(unittest.TestCase):
         self.assertEqual(summary["mode"], "compatible")
         self.assertEqual(mode, "compatible")
         self.assertEqual(len(root.findall(f".//{{{W_NS}}}drawing")), 0)
+
+
+class RtlTextTests(unittest.TestCase):
+    """Visual PDF order must be converted back to logical RTL order."""
+
+    def test_leading_pdf_period_moves_to_the_end(self):
+        self.assertEqual(_logical_rtl(".الجملة"), "الجملة.")
+        self.assertEqual(_logical_rtl("  ،كلمة"), "كلمة،")
+        self.assertEqual(_logical_rtl("."), ".")
+
+    def test_mixed_span_is_one_logical_box(self):
+        pdf = FIXTURE_DIR / "mock_arabic_legal_contract.pdf"
+        if not pdf.is_file():
+            self.skipTest("contract fixture not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.docx"
+            build_layout(str(pdf), str(out), no_ocr=True)
+            texts = [
+                "".join(t.text or "" for t in tc.iter(qn("w:t")))
+                for tc in document_root(out).iter(f"{{{W_NS}}}txbxContent")
+            ]
+        case = [t for t in texts if "0457" in t and "2026" in t]
+        self.assertEqual(len(case), 1)
+        self.assertIn("2026/ق/0457", case[0])
+        self.assertNotIn("//", case[0])
+
+    def test_logical_mixed_orders_date_runs(self):
+        pdf = FIXTURE_DIR / "mock_arabic_court_judgment.pdf"
+        if not pdf.is_file():
+            self.skipTest("judgment fixture not present")
+        doc = pymupdf.open(pdf)
+        try:
+            found = []
+            for page in doc:
+                for block in page.get_text("rawdict")["blocks"]:
+                    if block["type"] != 0:
+                        continue
+                    for line in block["lines"]:
+                        for span in line["spans"]:
+                            if "2026/11/24" in "".join(c["c"] for c in span["chars"]):
+                                found.append(_logical_mixed(span["chars"]))
+        finally:
+            doc.close()
+        self.assertTrue(found)
+        self.assertIn("24/11/2026", found[0])
+
+    def test_mostly_latin_span_keeps_accented_words(self):
+        pdf = FIXTURE_DIR / "mock_sworn_translator_file.pdf"
+        if not pdf.is_file():
+            self.skipTest("translator fixture not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.docx"
+            build_layout(str(pdf), str(out), no_ocr=True)
+            words = docx_words(out)
+        self.assertIn("étranger", words)
+        self.assertIn("français", words)
+
+    def test_adjacent_arabic_runs_do_not_glue(self):
+        pdf = FIXTURE_DIR / "mock_arabic_legal_case_report.pdf"
+        if not pdf.is_file():
+            self.skipTest("case-report fixture not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.docx"
+            build_layout(str(pdf), str(out), no_ocr=True)
+            words = docx_words(out)
+        self.assertIn("البند", words)
+        self.assertIn("المطلوب", words)
+
+    def test_libreoffice_pdf_export_does_not_double_dotted_letters(self):
+        soffice = shutil.which("soffice")
+        if not soffice:
+            self.skipTest("LibreOffice not installed")
+        pdf = FIXTURE_DIR / "mock_arabic_legal_contract.pdf"
+        if not pdf.is_file():
+            self.skipTest("contract fixture not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.docx"
+            build_layout(str(pdf), str(out), no_ocr=True)
+            profile = Path(tmp) / "profile"
+            subprocess.run(
+                [
+                    soffice,
+                    f"-env:UserInstallation=file://{profile}",
+                    "--headless",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    str(tmp),
+                    str(out),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=120,
+            )
+            exported = pymupdf.open(out.with_suffix(".pdf"))
+            try:
+                text = "".join(p.get_text("text") for p in exported)
+            finally:
+                exported.close()
+        self.assertIn("قانون", text)
+        self.assertNotIn("ققاننونن", text)
 
 
 class BadInputTests(unittest.TestCase):
@@ -415,9 +524,11 @@ class SchemaTests(unittest.TestCase):
             self.assertIsNone(ppr.find(f"{{{W_NS}}}noWrap"))
 
     def test_schema_validation_when_xsd_available(self):
-        xsd = os.environ.get("DOCDESK_WML_XSD")
-        if not xsd or not Path(xsd).is_file():
-            self.skipTest("set DOCDESK_WML_XSD to validate against ECMA-376")
+        xsd = os.environ.get("DOCDESK_WML_XSD") or str(
+            Path(__file__).parent / "schemas" / "ooxml" / "wml.xsd"
+        )
+        if not Path(xsd).is_file():
+            self.skipTest("ECMA-376 schemas are missing from tests/schemas")
         schema = etree.XMLSchema(etree.parse(xsd))
         for mode in ("layout", "compatible"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:

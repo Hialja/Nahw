@@ -21,13 +21,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng \
-            libreoffice-writer fonts-noto
+            tesseract-ocr libreoffice-writer fonts-noto
       - name: Install Python dependencies
         working-directory: tool
         run: python -m pip install -r requirements.lock
+      - name: Fetch accurate Tesseract models
+        working-directory: tool
+        run: ./download-tessdata.sh
       - name: Run regression suite
         working-directory: tool
+        # The ECMA-376 schemas are vendored in tests/schemas, so the strict
+        # schema test runs on every matrix entry without an env variable.
         run: python -m unittest discover -s tests -v
 
   docker:
@@ -36,5 +40,30 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker build -t nahw-docdesk tool
-      - name: Smoke test
-        run: docker run --rm nahw-docdesk --version
+      - name: Convert a fixture in both modes
+        run: |
+          mkdir -p /tmp/nahw-ci
+          for mode in layout compatible; do
+            docker run --rm \
+              -v "$PWD/tool/test-files:/in:ro" \
+              -v /tmp/nahw-ci:/out \
+              nahw-docdesk pdf2docx /in/mock_arabic_legal_contract.pdf \
+                -o /out/$mode.docx --no-ocr --mode $mode
+          done
+          python - <<'PY'
+          import json
+          for mode in ("layout", "compatible"):
+              report = json.load(open(f"/tmp/nahw-ci/{mode}.report.json"))
+              assert report["mode"] == mode, report
+              assert report["coverage"]["coverage"] >= 98.0, report
+              assert report["coverage"]["status"] == "pass", report
+          print("both modes passed the coverage gate inside Docker")
+          PY
+      - name: Round-trip both DOCX files back to PDF
+        run: |
+          for mode in layout compatible; do
+            docker run --rm -v /tmp/nahw-ci:/work nahw-docdesk \
+              docx2pdf /work/$mode.docx -o /work/$mode.pdf
+          done
+          test -s /tmp/nahw-ci/layout.pdf
+          test -s /tmp/nahw-ci/compatible.pdf

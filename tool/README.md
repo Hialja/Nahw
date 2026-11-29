@@ -151,10 +151,18 @@ per file, continues after a failure, and exits non-zero if any file failed.
 3. **Write editable text above it.** Each text span becomes an editable
    modern-DrawingML text box (`w:drawing` / `wp:anchor`) at that exact page
    point, right-to-left for Arabic and left-to-right for Latin. White text on a
-   dark header stays readable. Runs containing numbers, parentheses or Latin
-   inside an Arabic line get their own boxes at the PDF's own character
-   positions, so `(1000)` stays together and in place. The page size, margins
-   and page count are kept. The old VML (`w:pict` / `v:shape`) markup is gone:
+   dark header stays readable. Standalone Latin lines keep their own box at the
+   PDF's exact position, so `(1000)` stays together and in place. Visual PDF
+   order is converted back to logical RTL order before writing: sentence-final
+   periods move to the end, and a mixed Arabic/Latin span stays in one box so
+   `2026/ق/0457` and `24/11/2026` keep their punctuation on the right run.
+   Mostly-Latin spans keep their visual order, so accented words such as
+   `étranger` are not reversed, and bidi-neutral marks do not glue two Arabic
+   tokens together.
+   Run fonts deliberately omit `w:cs`; LibreOffice's PDF export duplicates
+   dotted Arabic glyphs when it is set, which breaks copy/search in the exported
+   PDF even though the page looks clean. The page size, margins and page count
+   are kept. The old VML (`w:pict` / `v:shape`) markup is gone:
    Word Online and mobile Word do not render it reliably. Desktop Word and
    LibreOffice round-trips are automated; Word Online and mobile Word still
    need the manual check below.
@@ -195,8 +203,10 @@ OCR. `--force-ocr` forces that path even when a text layer exists.
 
 ### Rendering check before delivery
 
-Automated checks cover editable-word coverage, schema-valid WordprocessingML,
-no VML in either mode, and a LibreOffice round-trip in both modes. They cannot
+Automated checks cover editable-word coverage, schema-valid WordprocessingML
+(the ECMA-376 schemas are vendored in `tests/schemas`, so the test runs by
+default), no VML in either mode, a LibreOffice round-trip in both modes, and a
+LibreOffice-exported PDF text layer free of doubled dotted letters. They cannot
 open Word Online or Word Mobile from here. Before calling either file ready,
 open **both** DOCX outputs in:
 
@@ -215,6 +225,10 @@ open **both** DOCX outputs in:
 - **Layout mode** keeps text in editable DrawingML boxes rather than flowing
   paragraphs. Use `--mode compatible` if the client needs to reflow it in their
   own template; that writer uses only standard paragraphs, tables and styles.
+- There is deliberately no `mc:AlternateContent` VML fallback: it would put
+  back the exact legacy markup that Word Online and mobile Word fail to render.
+  Very old Word builds that cannot handle modern DrawingML should receive the
+  compatible file instead.
 - **Text fainter than 50% opacity** (watermarks, ghost stamps) is baked into the
   background image so it keeps its real lightness; it is not editable text.
   Word has no text-opacity setting, and a solid box over it made marks darker
@@ -252,11 +266,16 @@ Done:
   removal requires position plus a whole-word match.
 - Layout output is asserted to contain DrawingML anchors and no VML anywhere;
   compatible output is asserted to contain no drawings, no VML and no floating
-  boxes. Both outputs are checked against the ECMA-376 WordprocessingML schema
-  (the Microsoft `wps` extension is stripped for that strict check).
-- `tests/`, CI across Python 3.12–3.14, a Docker build, pinned
-  `requirements.lock`, `.gitignore`, and a tessdata download script that fetches
-  the accurate `tessdata_best` models.
+  boxes. Both outputs are checked against the vendored ECMA-376
+  WordprocessingML schema (the Microsoft `wps` extension is stripped for that
+  strict check).
+- Sentence-final punctuation and mixed Arabic/Latin runs are restored to
+  logical order, and the LibreOffice-exported PDF text layer is checked for
+  doubled dotted glyphs.
+- `tests/`, CI across Python 3.12–3.14, a Docker job that converts both modes
+  and round-trips them to PDF, pinned `requirements.lock`, `.gitignore`, and a
+  tessdata download script that fetches the accurate `tessdata_best` models.
+  CI uses that script instead of the smaller apt language packs.
 - A page where OCR yields no words now fails loudly instead of producing an
   empty DOCX.
 
@@ -286,6 +305,7 @@ Still required before an accuracy claim or unattended production use:
 | `pdf2docx.sh` | Step 1: PDF -> editable DOCX, text preview and visual-check PDF |
 | `docx2pdf.sh` | Step 2: edited DOCX -> PDF |
 | `tests/` | Regression tests (`python -m unittest discover -s tests -v`) |
+| `tests/schemas/` | Vendored ECMA-376 schemas for the default strict WML validation |
 | `Dockerfile` | Pinned Python + Tesseract + LibreOffice + Noto Arabic font |
 | `requirements.lock` | Exact dependency versions |
 | `download-tessdata.sh` | Fetches `ara` and `eng` Tesseract models (not committed) |
