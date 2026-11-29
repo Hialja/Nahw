@@ -62,8 +62,8 @@ rewriting, certified translation, or legal advice.
   the price of the job. Nahw turns it into 20 minutes of review.
 - The output is a normal `.docx` they can edit in Word. Every heading and line of
   text is an editable box at its original position; the colour and the rules are
-  still there. No new software to learn. `--mode text` is available when they
-  want clean flowing paragraphs instead of the design.
+  still there. No new software to learn. `--mode compatible` is available when
+  they want clean flowing paragraphs instead of the design.
 - Files are processed on the office machine. Nothing is uploaded to a cloud
   service, which matters for court documents and personal data.
 - Arabic punctuation and direction are fixed automatically — the small errors

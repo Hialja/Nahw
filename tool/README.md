@@ -7,13 +7,17 @@ memoranda, court submissions, university theses, and translation agency
 deliverables. Those PDFs store each glyph separately, so normal extraction
 returns `الف صل` instead of `الفصل`, drops table cells, and reorders sentences.
 
-`docdesk` has two output modes. **`layout`** (the default) puts every line back
-at its original coordinates as an editable text box and redraws the PDF's rules,
-frames and colours, so the Word file keeps the design of the original. **`text`**
-rebuilds clean flowing RTL paragraphs and tables, useful when the client wants
-to reformat the document in their own template.
+`docdesk` has two independent output modes. **`layout`** (the default) puts
+every line back at its original coordinates as an editable DrawingML text box
+and redraws the PDF's rules, frames and colours, so the Word file keeps the
+design of the original. **`compatible`** rebuilds clean flowing RTL paragraphs
+and tables with ordinary Word styles, no floating boxes and no absolute
+positioning, useful when the client wants to reformat the document in their own
+template. `--mode text` is kept as an alias for `compatible`.
 
-For pages with a broken text layer, both modes read the page visually with OCR.
+Both modes share the same text extraction/OCR and the same coverage gate, but
+they do not share a renderer: changing one cannot silently alter the other. For
+pages with a broken text layer, both read the page visually with OCR.
 
 ## What it does
 
@@ -21,7 +25,7 @@ For pages with a broken text layer, both modes read the page visually with OCR.
 |---|---|
 | `docdesk info file.pdf` | Reports which pages have a broken text layer and need OCR |
 | `docdesk pdf2docx file.pdf` | Editable RTL DOCX, original design kept (default `layout`) |
-| `docdesk pdf2docx file.pdf --mode text` | Clean flowing paragraphs and real tables instead |
+| `docdesk pdf2docx file.pdf --mode compatible` | Clean flowing paragraphs and real tables instead (`--mode text` also works) |
 | `docdesk pdf2txt file.pdf` | Clean UTF-8 text (for translation, search, or a CAT tool) |
 | `docdesk clean file.docx` | Fixes an existing Word file: RTL, complex-script font, punctuation, table direction |
 | `docdesk docx2pdf file.docx` | Renders a Word file to PDF (round-trip and preview checks) |
@@ -37,10 +41,11 @@ text layer, so their coverage is reported as `not_applicable` and the OCR words
 are highlighted in yellow instead.
 
 On all five Arabic fixtures (court judgment, case report, contract, notice,
-sworn translator file), the gate now scores **100%** in both layout and
-text mode. The regression suite converts all five in both modes and fails if
-any drops below 98%. That measures editability, not visual similarity; a
-rendered PDF can look perfect while its words are baked into a background image.
+sworn translator file), the gate now scores **100%** in both `layout` and
+`compatible` mode. The regression suite converts all five in both modes and
+fails if any drops below 98%. That measures editability, not visual similarity;
+a rendered PDF can look perfect while its words are baked into a background
+image.
 Comparison splits Arabic/Latin/digit runs before scoring, so a PDF word like
 `نوفمبر24` or `salahالحريف` is correctly matched against separate editable
 boxes. Watermark marks are read in reversed visual order too, so a faint
@@ -114,8 +119,8 @@ The raw CLI commands are available too:
 
 ```bash
 .venv/bin/docdesk info client.pdf
-.venv/bin/docdesk pdf2docx client.pdf -o client.docx              # keeps the design
-.venv/bin/docdesk pdf2docx client.pdf --mode text -o flowing.docx # clean paragraphs
+.venv/bin/docdesk pdf2docx client.pdf -o client.docx                    # keeps the design
+.venv/bin/docdesk pdf2docx client.pdf --mode compatible -o flowing.docx # clean paragraphs
 .venv/bin/docdesk pdf2docx client.pdf --force-ocr -o scan.docx    # scanned PDF
 .venv/bin/docdesk clean client-draft.docx -o client-final.docx
 .venv/bin/docdesk docx2pdf client.docx -o client.pdf              # DOCX -> PDF
@@ -137,20 +142,22 @@ per file, continues after a failure, and exits non-zero if any file failed.
    colour; every vector line and rectangle gives its coordinates and stroke.
 2. **Bake the artwork once.** All fills, rules, coloured banners, shaded rows,
    seals and signature curves are redrawn into one page image, keeping each
-   shape's own fill/stroke opacity. Word cannot reliably layer many small VML
-   shapes and PNGs without one painting white over another, so a single
-   background keeps every colour and layer intact. Faint diagonal watermarks
+   shape's own fill/stroke opacity. Word cannot reliably layer many small shapes
+   and PNGs without one painting white over another, so a single background
+   keeps every colour and layer intact. Faint diagonal watermarks
    (`نموذج تجريبي`, `COPIE`) are composited into that same background instead
    of becoming solid text, and opaque body text is erased from the artwork
    before it is embedded.
-3. **Write editable text above it.** Each text span becomes an editable VML text
-   box anchored to the page at that exact point, right-to-left for Arabic and
-   left-to-right for Latin. White text on a dark header stays readable. Runs
-   containing numbers, parentheses or Latin inside an Arabic line get their own
-   boxes at the PDF's own character positions, so `(1000)` stays together and in
-   place. The page size, margins and page count are kept. The WordprocessingML
-   is schema-valid, so the DOCX opens in Word Online as well as desktop Word
-   and LibreOffice.
+3. **Write editable text above it.** Each text span becomes an editable
+   modern-DrawingML text box (`w:drawing` / `wp:anchor`) at that exact page
+   point, right-to-left for Arabic and left-to-right for Latin. White text on a
+   dark header stays readable. Runs containing numbers, parentheses or Latin
+   inside an Arabic line get their own boxes at the PDF's own character
+   positions, so `(1000)` stays together and in place. The page size, margins
+   and page count are kept. The old VML (`w:pict` / `v:shape`) markup is gone:
+   Word Online and mobile Word do not render it reliably. Desktop Word and
+   LibreOffice round-trips are automated; Word Online and mobile Word still
+   need the manual check below.
 4. **Scans go through OCR first.** When the text layer is broken, Tesseract words
    are clustered into lines and each line becomes one positioned text box.
 
@@ -163,7 +170,7 @@ cover, red/green status pills, gold header bar and shaded status rows. Fonts are
 substituted (typically Noto Naskh Arabic for FreeSerif), so glyph shapes differ
 slightly.
 
-### Text mode (`--mode text`)
+### Compatible mode (`--mode compatible`, alias `--mode text`)
 
 1. **Detect.** `pdftext.needs_ocr` scores the text layer: a high share of
    single-letter tokens, missing spaces, or almost no text means the layer is
@@ -186,13 +193,28 @@ slightly.
 Scanned PDFs are detected automatically (`no text layer`) and go straight to
 OCR. `--force-ocr` forces that path even when a text layer exists.
 
+### Rendering check before delivery
+
+Automated checks cover editable-word coverage, schema-valid WordprocessingML,
+no VML in either mode, and a LibreOffice round-trip in both modes. They cannot
+open Word Online or Word Mobile from here. Before calling either file ready,
+open **both** DOCX outputs in:
+
+1. Word Desktop — layout should be near-identical to the PDF; compatible should
+   reflow cleanly in RTL.
+2. Word Online — layout must open and show the text; small spacing differences
+   are expected. Compatible should open with normal paragraphs/tables.
+3. Word Mobile — same expectation; flag any file that fails to open.
+4. LibreOffice — already round-tripped in CI, but recheck the delivered copy.
+
 ## Limits (tell the client these)
 
 - **Scanned handwriting** is out of scope. Printed text only.
 - **Ruled tables** survive in both vector and scanned PDFs. Borderless tables
   are returned as text, not as a table.
-- **Layout mode** keeps text in editable boxes rather than flowing paragraphs.
-  Use `--mode text` if the client needs to reflow it in their own template.
+- **Layout mode** keeps text in editable DrawingML boxes rather than flowing
+  paragraphs. Use `--mode compatible` if the client needs to reflow it in their
+  own template; that writer uses only standard paragraphs, tables and styles.
 - **Text fainter than 50% opacity** (watermarks, ghost stamps) is baked into the
   background image so it keeps its real lightness; it is not editable text.
   Word has no text-opacity setting, and a solid box over it made marks darker
@@ -200,8 +222,8 @@ OCR. `--force-ocr` forces that path even when a text layer exists.
 - **Embedded raster images** (scanned-in logos, photos, raster stamps) are not
   reproduced. Vector seals, signature curves and rules are kept in the page
   background image; the text above them stays editable.
-- **Borderless tables** stay as positioned text in layout mode; `--mode text`
-  rebuilds ruled tables as real Word tables.
+- **Borderless tables** stay as positioned text in layout mode;
+  `--mode compatible` rebuilds ruled tables as real Word tables.
 - Arabic-Indic digits (`٠١٢`) come back as Western digits.
 - A low-resolution scan (200 dpi or less) loses short words and fine numbers;
   scan at 300 dpi when you can.
@@ -223,11 +245,15 @@ Done:
   one clean error line.
 - Low-confidence OCR words are kept, highlighted yellow, and listed in
   `report.json` with all numeric tokens.
-- Text mode rebuilds paragraphs and ruled tables from the PDF's own words
+- Compatible mode rebuilds paragraphs and ruled tables from the PDF's own words
   instead of collapsing each page into one paragraph.
 - A fixture test converts all five Arabic PDFs in both modes and asserts the
   98% gate passes; tokenization splits Arabic/Latin/digit runs, and faint-word
   removal requires position plus a whole-word match.
+- Layout output is asserted to contain DrawingML anchors and no VML anywhere;
+  compatible output is asserted to contain no drawings, no VML and no floating
+  boxes. Both outputs are checked against the ECMA-376 WordprocessingML schema
+  (the Microsoft `wps` extension is stripped for that strict check).
 - `tests/`, CI across Python 3.12–3.14, a Docker build, pinned
   `requirements.lock`, `.gitignore`, and a tessdata download script that fetches
   the accurate `tessdata_best` models.
@@ -251,8 +277,9 @@ Still required before an accuracy claim or unattended production use:
 |---|---|
 | `docdesk/pdftext.py` | Text-layer scoring, punctuation normalisation, spacing |
 | `docdesk/ocr.py` | Rendering, two-pass OCR, line/paragraph/table reconstruction |
-| `docdesk/docxbuild.py` | RTL DOCX writer for `--mode text` |
+| `docdesk/docxbuild.py` | RTL DOCX writer for `--mode compatible` |
 | `docdesk/layout.py` | Design-preserving writer (default) |
+| `docdesk/drawing.py` | Modern DrawingML text boxes/background image used by `layout` |
 | `docdesk/clean.py` | Existing-DOCX normaliser |
 | `docdesk/cli.py` | Command line interface, input validation, coverage gate, batch |
 | `docdesk/coverage.py` | Editable-word measurement and `report.json` |

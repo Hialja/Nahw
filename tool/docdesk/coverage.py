@@ -64,7 +64,7 @@ def source_words(doc: pymupdf.Document, skip_faint: bool = True) -> list[str]:
 
 
 def docx_words(path: str | Path) -> list[str]:
-    """Every editable word in a DOCX, including VML text boxes and tables."""
+    """Every editable word in a DOCX, including DrawingML text boxes and tables."""
     doc = Document(str(path))
     parts: list[str] = [p.text for p in doc.paragraphs]
     for table in doc.tables:

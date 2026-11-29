@@ -31,7 +31,9 @@ A good result: the same page count, headings in the same place and colour, the
 rules/box/signature lines still there, and full editable Arabic text. Expect a
 hand-corrected word here and there (`أما`, `مبدأ`) — that is why the service
 sells a reviewed draft. For clean flowing paragraphs instead of the design, add
-`--mode text` to the `docdesk pdf2docx` command.
+`--mode compatible` to the `docdesk pdf2docx` command (`--mode text` remains as
+an alias). The two writers are independent: `layout` uses modern DrawingML
+text boxes, `compatible` uses ordinary Word paragraphs and tables.
 
 ## Files
 
@@ -51,7 +53,7 @@ sells a reviewed draft. For clean flowing paragraphs instead of the design, add
 | `tool/pdf2docx.sh` | Step 1: PDF -> DOCX, with text preview and visual check |
 | `tool/docx2pdf.sh` | Step 2: edited DOCX -> PDF |
 | `tool/Dockerfile` | Pinned environment: Python, Tesseract, LibreOffice, Noto Arabic font |
-| `tool/tests/` | Regression tests for coverage, bad input, text mode and schema validity |
+| `tool/tests/` | Regression tests for coverage, bad input, both render modes and schema validity |
 | `.github/workflows/ci.yml` | Tests on Python 3.12–3.14 plus a Docker build |
 | `Nahw-Office-Pilot.pdf` | **Ready to send** — 2 pages: the offer + the before/after proof. Regenerate with `tool/.venv/bin/python make-pilot.py`. |
 | `make-pilot.py` | Rebuilds the pilot PDF from the two HTML pages; fails if a page overflows A4. |
@@ -69,11 +71,11 @@ cd tool
 
 Every conversion writes a `report.json` with editable-word coverage, flagged
 numbers and low-confidence OCR words. The default gate is 98%: below that the
-command exits non-zero. All five Arabic fixtures pass in both modes at
-100% editable coverage, including the court judgment and the case report
-that used to fail the gate. That measures editability, not OCR accuracy; there
-is no validated real-scan accuracy figure yet. Full details, install steps,
-and limits in `tool/README.md`.
+command exits non-zero. All five Arabic fixtures pass in both `layout` and
+`compatible` mode at 100% editable coverage, including the court judgment and
+the case report that used to fail the gate. That measures editability, not OCR
+accuracy; there is no validated real-scan accuracy figure yet. Full details,
+install steps, and limits in `tool/README.md`.
 
 ## What changed in the research
 

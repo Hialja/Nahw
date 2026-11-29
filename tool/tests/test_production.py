@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from copy import deepcopy
 import shutil
 import tempfile
 import unittest
@@ -30,6 +31,23 @@ from docdesk.ocr import OcrFailure, Line, Para, elements_from_text_page, require
 from docdesk.pdftext import mark_tokens, split_tokens
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+VML_NS = "urn:schemas-microsoft-com:vml"
+WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+WPS_NS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+
+def document_root(path: Path):
+    with zipfile.ZipFile(path) as zf:
+        return etree.fromstring(zf.read("word/document.xml"))
+
+
+def word_xml_roots(path: Path):
+    """Every XML part that could contain shapes or frames."""
+    with zipfile.ZipFile(path) as zf:
+        for name in zf.namelist():
+            if name.startswith("word/") and name.endswith(".xml"):
+                yield name, etree.fromstring(zf.read(name))
 
 
 def make_pdf(path: Path, lines: list[str], *, faint: bool = False) -> None:
@@ -112,7 +130,7 @@ class CoverageTests(unittest.TestCase):
         self.assertIn("نموذج", marks)
         self.assertIn("تجريبي", marks)
 
-    def test_docx_words_includes_vml_textboxes(self):
+    def test_docx_words_includes_textboxes(self):
         with tempfile.TemporaryDirectory() as tmp:
             pdf = Path(tmp) / "in.pdf"
             out = Path(tmp) / "out.docx"
@@ -121,6 +139,65 @@ class CoverageTests(unittest.TestCase):
             words = docx_words(out)
         self.assertIn("COURT", words)
         self.assertIn("PARTY", words)
+
+
+class RenderModeTests(unittest.TestCase):
+    """The two writers are independent and must not leak each other's markup."""
+
+    def test_layout_uses_drawingml_without_any_vml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf, out = Path(tmp) / "in.pdf", Path(tmp) / "out.docx"
+            make_pdf(pdf, ["المحكمة قررت", "التاريخ 2026"], faint=True)
+            build_layout(str(pdf), str(out), no_ocr=True)
+            parts = list(word_xml_roots(out))
+            root = document_root(out)
+        for _name, part in parts:
+            self.assertEqual(len(part.findall(f".//{{{W_NS}}}pict")), 0)
+            for element in part.iter():
+                self.assertNotEqual(etree.QName(element).namespace, VML_NS)
+        self.assertGreater(len(root.findall(f".//{{{W_NS}}}drawing")), 0)
+        self.assertGreater(len(root.findall(f".//{{{WP_NS}}}anchor")), 0)
+        self.assertGreater(len(root.findall(f".//{{{WPS_NS}}}wsp")), 0)
+        self.assertGreater(len(root.findall(f".//{{{W_NS}}}txbxContent")), 0)
+        self.assertGreater(len(root.findall(f".//{{{A_NS}}}blip")), 0)
+
+    def test_compatible_uses_only_ordinary_paragraphs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf, out = Path(tmp) / "in.pdf", Path(tmp) / "out.docx"
+            make_pdf(pdf, ["COURT DECISION 2026", "PARTY NAME"])
+            args = build_parser().parse_args(
+                ["pdf2docx", str(pdf), "-o", str(out), "--no-ocr",
+                 "--mode", "compatible"]
+            )
+            code = _run(args)
+            parts = list(word_xml_roots(out))
+            root = document_root(out)
+            words = docx_words(out)
+        self.assertEqual(code, 0)
+        for _name, part in parts:
+            for namespace in (VML_NS, WP_NS, WPS_NS):
+                for element in part.iter():
+                    self.assertNotEqual(etree.QName(element).namespace, namespace)
+        self.assertEqual(len(root.findall(f".//{{{W_NS}}}drawing")), 0)
+        self.assertEqual(len(root.findall(f".//{{{W_NS}}}framePr")), 0)
+        self.assertGreater(len(root.findall(f".//{{{W_NS}}}p")), 0)
+        self.assertIn("COURT", words)
+
+    def test_text_alias_uses_compatible_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf, out = Path(tmp) / "in.pdf", Path(tmp) / "out.docx"
+            report = Path(tmp) / "report.json"
+            make_pdf(pdf, ["COURT DECISION"])
+            args = build_parser().parse_args(
+                ["pdf2docx", str(pdf), "-o", str(out), "--no-ocr",
+                 "--mode", "text", "--report", str(report)]
+            )
+            summary = args.func(args)
+            root = document_root(out)
+            mode = json.loads(report.read_text())["mode"]
+        self.assertEqual(summary["mode"], "compatible")
+        self.assertEqual(mode, "compatible")
+        self.assertEqual(len(root.findall(f".//{{{W_NS}}}drawing")), 0)
 
 
 class BadInputTests(unittest.TestCase):
@@ -202,7 +279,7 @@ class RealFixtureTests(unittest.TestCase):
             self.skipTest(f"fixtures not present: {', '.join(missing)}")
         parser = build_parser()
         for name in FIXTURES:
-            for mode in ("layout", "text"):
+            for mode in ("layout", "compatible"):
                 with self.subTest(fixture=name, mode=mode), tempfile.TemporaryDirectory() as tmp:
                     out = Path(tmp) / "out.docx"
                     args = parser.parse_args(
@@ -342,13 +419,24 @@ class SchemaTests(unittest.TestCase):
         if not xsd or not Path(xsd).is_file():
             self.skipTest("set DOCDESK_WML_XSD to validate against ECMA-376")
         schema = etree.XMLSchema(etree.parse(xsd))
-        with tempfile.TemporaryDirectory() as tmp:
-            pdf, out = Path(tmp) / "in.pdf", Path(tmp) / "out.docx"
-            make_pdf(pdf, ["المحكمة قررت", "التاريخ 2026"])
-            build_layout(str(pdf), str(out), no_ocr=True)
-            with zipfile.ZipFile(out) as zf:
-                root = etree.fromstring(zf.read("word/document.xml"))
-        self.assertTrue(schema.validate(root), str(schema.error_log))
+        for mode in ("layout", "compatible"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                pdf, out = Path(tmp) / "in.pdf", Path(tmp) / "out.docx"
+                make_pdf(pdf, ["المحكمة قررت", "التاريخ 2026"])
+                args = build_parser().parse_args(
+                    ["pdf2docx", str(pdf), "-o", str(out), "--no-ocr",
+                     "--mode", mode]
+                )
+                _run(args)
+                root = document_root(out)
+                # ECMA-376 does not publish the Microsoft wps extension schema.
+                # The DrawingML structure is asserted in RenderModeTests, so
+                # strip only that extension and strictly validate the WML layer.
+                check = deepcopy(root)
+                for data in check.iter(f"{{{A_NS}}}graphicData"):
+                    for shape in data.findall(f"{{{WPS_NS}}}wsp"):
+                        data.remove(shape)
+                self.assertTrue(schema.validate(check), str(schema.error_log))
 
 
 class OcrPathTests(unittest.TestCase):

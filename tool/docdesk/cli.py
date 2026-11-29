@@ -210,6 +210,10 @@ def cmd_info(args) -> dict:
 
 def cmd_pdf2docx(args) -> dict:
     _tessdata(args.tessdata)
+    # "text" is kept as a legacy alias; both names use the same compatible
+    # writer, independent of the layout writer.
+    mode = getattr(args, "mode", "layout")
+    mode = "compatible" if mode == "text" else mode
     out = args.out or str(Path(args.pdf).with_suffix(".docx"))
     doc = _open(
         args.pdf,
@@ -222,7 +226,7 @@ def cmd_pdf2docx(args) -> dict:
 
     all_elements = []
     try:
-        if getattr(args, "mode", "layout") == "layout":
+        if mode == "layout":
             summary = build_layout(
                 args.pdf,
                 out,
@@ -274,13 +278,13 @@ def cmd_pdf2docx(args) -> dict:
             )
             pages_ocr = ocr_pages
 
-        summary.update({"file": args.pdf, "out": out})
+        summary.update({"file": args.pdf, "out": out, "mode": mode})
         summary.update(
             _report_and_check(
                 args,
                 out,
                 doc,
-                mode=getattr(args, "mode", "layout"),
+                mode=mode,
                 pages_ocr=pages_ocr,
                 low_confidence=low_confidence,
                 numbers=_numbers(
@@ -496,9 +500,12 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--no-ocr", action="store_true")
     d.add_argument(
         "--mode",
-        choices=("layout", "text"),
+        choices=("layout", "compatible", "text"),
         default="layout",
-        help="layout keeps the original design; text gives clean flowing paragraphs",
+        help=(
+            "layout keeps the original design with DrawingML shapes; "
+            "compatible uses only paragraphs and tables (text is a legacy alias)"
+        ),
     )
     d.set_defaults(func=cmd_pdf2docx)
 
@@ -530,7 +537,9 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--recursive", action="store_true")
     b.add_argument("--force-ocr", action="store_true")
     b.add_argument("--no-ocr", action="store_true")
-    b.add_argument("--mode", choices=("layout", "text"), default="layout")
+    b.add_argument(
+        "--mode", choices=("layout", "compatible", "text"), default="layout"
+    )
     b.set_defaults(func=cmd_batch)
     return p
 

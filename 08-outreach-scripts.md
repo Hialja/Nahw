@@ -125,7 +125,7 @@ Note: end with a question that's easy to answer "نعم". Don't end with a link 
 > 1. Arabic PDFs come out as editable Word with the original design — headings, colours, rules, tables and right-to-left text kept.
 > 2. A human-reviewed pass on top, so the file you deliver is checked, not raw machine output.
 >
-> On five Arabic fixtures, 100% of source words stay editable in both layout and text mode; every file gets a review report listing numbers and low-confidence words. Names, numbers and citations are still checked by a person before delivery.
+> On five Arabic fixtures, 100% of source words stay editable in both layout and compatible mode; every file gets a review report listing numbers and low-confidence words. Names, numbers and citations are still checked by a person before delivery.
 >
 > I've attached a one-page sample using a public legal text — before and after.
 >

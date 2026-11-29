@@ -1,10 +1,11 @@
 """Design-preserving PDF -> DOCX conversion.
 
 Instead of flattening a page into flowing paragraphs, this writer puts every
-text span back at its original coordinates as an editable text box, and
-rebuilds the PDF's vector artwork (with its real opacity) plus faint watermark
-text as one page background image. The result keeps headings, colours, rules,
-signature lines and the overall page design.
+text span back at its original coordinates as an editable DrawingML text box,
+and rebuilds the PDF's vector artwork (with its real opacity) plus faint
+watermark text as one page background image. The result keeps headings,
+colours, rules, signature lines and the overall page design. Modern DrawingML
+is used instead of legacy VML so Word Online and mobile Word can open the file.
 
 For pages without a usable text layer, OCR words are placed at their own boxes
 so a scanned page is still editable and still looks like the original.
@@ -12,21 +13,17 @@ so a scanned page is still editable and still looks like the original.
 
 from __future__ import annotations
 
-from lxml import etree
 from docx import Document
 from docx.enum.text import WD_BREAK
-from docx.oxml import OxmlElement
-from docx.oxml.ns import qn
 from docx.shared import Pt
 from PIL import Image
-from itertools import count
 import io
 import math
 import pymupdf
 import unicodedata
 import numpy as np
 
-from . import ocr
+from . import drawing, ocr
 from .clean import DEFAULT_FONT
 from .pdftext import (
     ARABIC_RE,
@@ -35,41 +32,6 @@ from .pdftext import (
     needs_ocr,
     strip_bidi,
 )
-
-V = "urn:schemas-microsoft-com:vml"
-O = "urn:schemas-microsoft-com:office:office"
-W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-
-_SHAPE_IDS = count(1000)
-
-
-def _shape_id() -> str:
-    # Word/VML needs unique IDs; reusing one made LibreOffice drop shapes.
-    return "_x0000_s%d" % next(_SHAPE_IDS)
-
-
-def _new_pict(para):
-    run = para.add_run()
-    run.font.size = Pt(1)
-    pict = OxmlElement("w:pict")
-    run._r.append(pict)
-    st = etree.SubElement(pict, f"{{{V}}}shapetype")
-    st.set("id", "_x0000_t202")
-    st.set("coordsize", "21600,21600")
-    st.set(f"{{{O}}}spt", "202")
-    st.set("path", "m,l,21600r21600,l21600,xe")
-    etree.SubElement(st, f"{{{V}}}stroke").set("joinstyle", "miter")
-    etree.SubElement(st, f"{{{V}}}path").set("gradientshapeok", "t")
-    return pict
-
-
-def _style(x, y, w, h, z) -> str:
-    return (
-        f"position:absolute;left:{x:.1f}pt;top:{y:.1f}pt;"
-        f"width:{w:.1f}pt;height:{h:.1f}pt;z-index:{z};"
-        "mso-position-horizontal-relative:page;"
-        "mso-position-vertical-relative:page"
-    )
 
 
 def _arabic_ratio(text: str) -> float:
@@ -86,103 +48,10 @@ def _textbox(para, text, x0, y0, x1, y1, size, bold, italic, color, font,
     # wide Arabic boxes wrap and double up in LibreOffice, so keep those tight.
     width = max(x1 - x0 + (40.0 if rtl else 160.0), 60.0)
     left = x1 - width if rtl else x0
-    pict = _new_pict(para)
-    sh = etree.SubElement(pict, f"{{{V}}}shape")
-    sh.set("id", _shape_id())
-    sh.set("type", "#_x0000_t202")
-    sh.set("style", _style(left, y0, width, max(size * 2.2, 12.0), 2))
-    sh.set("stroked", "f")
-    sh.set("filled", "f")
-
-    tb = etree.SubElement(sh, f"{{{V}}}textbox")
-    tb.set("inset", "0,0,0,0")
-    tc = etree.SubElement(tb, f"{{{W}}}txbxContent")
-    tp = etree.SubElement(tc, f"{{{W}}}p")
-    ppr = etree.SubElement(tp, f"{{{W}}}pPr")
-    # Schema order matters to Word Online: bidi, spacing, then jc.
-    if rtl:
-        etree.SubElement(ppr, f"{{{W}}}bidi").set(qn("w:val"), "1")
-    spacing = etree.SubElement(ppr, f"{{{W}}}spacing")
-    spacing.set(qn("w:before"), "0")
-    spacing.set(qn("w:after"), "0")
-    spacing.set(qn("w:line"), "240")
-    spacing.set(qn("w:lineRule"), "auto")
-    jc = etree.SubElement(ppr, f"{{{W}}}jc")
-    # With w:bidi, Word/LibreOffice invert the meaning of jc: "right" puts
-    # the line at the physical LEFT of the box. "left" is the right-aligned
-    # edge we want for RTL, and also the correct value for LTR spans.
-    jc.set(qn("w:val"), "left")
-
-    run = etree.SubElement(tp, f"{{{W}}}r")
-    rpr = etree.SubElement(run, f"{{{W}}}rPr")
-    rf = etree.SubElement(rpr, f"{{{W}}}rFonts")
-    for attr in ("ascii", "hAnsi", "cs", "eastAsia"):
-        rf.set(qn(f"w:{attr}"), font)
-    if bold:
-        etree.SubElement(rpr, f"{{{W}}}b")
-        etree.SubElement(rpr, f"{{{W}}}bCs")
-    if italic:
-        etree.SubElement(rpr, f"{{{W}}}i")
-        etree.SubElement(rpr, f"{{{W}}}iCs")
-    etree.SubElement(rpr, f"{{{W}}}color").set(qn("w:val"), "%06x" % (color & 0xFFFFFF))
-    sz = etree.SubElement(rpr, f"{{{W}}}sz")
-    sz.set(qn("w:val"), str(int(round(size * 2))))
-    szcs = etree.SubElement(rpr, f"{{{W}}}szCs")
-    szcs.set(qn("w:val"), str(int(round(size * 2))))
-    if highlight:
-        # A reviewer must see which words OCR guessed. Highlight is visible in
-        # Word and LibreOffice and survives further editing.
-        etree.SubElement(rpr, f"{{{W}}}highlight").set(qn("w:val"), "yellow")
-    if rtl:
-        etree.SubElement(rpr, f"{{{W}}}rtl").set(qn("w:val"), "1")
-    t = etree.SubElement(run, f"{{{W}}}t")
-    if text != text.strip():
-        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-    t.text = text
-
-
-def _color_tuple(value) -> tuple[float, float, float]:
-    if value is None:
-        return (0.0, 0.0, 0.0)
-    if isinstance(value, (tuple, list)):
-        return tuple(value[:3])
-    return (((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255)
-
-
-def _stroke(parent, value, weight):
-    st = etree.SubElement(parent, f"{{{V}}}stroke")
-    st.set("color", "#%02x%02x%02x" % tuple(int(v * 255) for v in _color_tuple(value)))
-    st.set("weight", "%.2fpt" % (weight or 1.0))
-
-
-def _line(para, x0, y0, x1, y1, color, weight):
-    pict = _new_pict(para)
-    ln = etree.SubElement(pict, f"{{{V}}}line")
-    ln.set("id", _shape_id())
-    ln.set("style", "position:absolute;z-index:1;mso-position-horizontal-relative:page;mso-position-vertical-relative:page")
-    ln.set("from", f"{x0:.1f}pt,{y0:.1f}pt")
-    ln.set("to", f"{x1:.1f}pt,{y1:.1f}pt")
-    ln.set("stroked", "t")
-    _stroke(ln, color, weight)
-
-
-def _rect(para, x0, y0, x1, y1, color=None, weight=None, fill=None):
-    pict = _new_pict(para)
-    rect = etree.SubElement(pict, f"{{{V}}}rect")
-    rect.set("id", _shape_id())
-    rect.set("style", _style(x0, y0, x1 - x0, y1 - y0, 1))
-    if fill is not None:
-        rect.set("filled", "t")
-        etree.SubElement(rect, f"{{{V}}}fill").set(
-            "color", "#%02x%02x%02x" % tuple(int(v * 255) for v in _color_tuple(fill))
-        )
-    else:
-        rect.set("filled", "f")
-    if color is not None:
-        rect.set("stroked", "t")
-        _stroke(rect, color, weight)
-    else:
-        rect.set("stroked", "f")
+    drawing.add_textbox(
+        para, text, left, y0, width, max(size * 2.2, 12.0), size,
+        bold, italic, color, font, rtl=rtl, highlight=highlight,
+    )
 
 
 def _setup(doc: Document, page: pymupdf.Page):
@@ -364,11 +233,11 @@ def _erase_opaque_text(full, base, page, traces, scale: int = 3) -> Image.Image:
 def _draw_background(doc, para, page, traces):
     """Rasterise the graphic layer and faint text as one page background.
 
-    Word/VML has no reliable transparency or z-order for mixed shapes and
-    images: a transparent PNG can paint white over earlier rules. Rendering
-    every PDF drawing together keeps all fills, colours, their opacity and
-    their layering, and the faint watermark text is baked into the same image
-    because Word cannot give editable text a low opacity.
+    Mixing transparent shapes and images in Word is unreliable: a transparent
+    PNG can paint white over earlier rules. Rendering every PDF drawing
+    together keeps all fills, colours, their opacity and their layering, and
+    the faint watermark text is baked into the same image because Word cannot
+    give editable text a low opacity.
     """
     drawings = page.get_drawings()
     faint = any(opacity < FAINT_OPACITY for _rect, opacity, _text in traces)
@@ -381,12 +250,7 @@ def _draw_background(doc, para, page, traces):
     buf = io.BytesIO()
     img.save(buf, "PNG")
     rid, _ = doc.part.get_or_add_image(buf)
-    pict = _new_pict(para)
-    sh = etree.SubElement(pict, f"{{{V}}}shape")
-    sh.set("id", _shape_id())
-    sh.set("style", _style(0, 0, page.rect.width, page.rect.height, -1))
-    sh.set("stroked", "f")
-    etree.SubElement(sh, f"{{{V}}}imagedata").set(qn("r:id"), rid)
+    drawing.add_picture(para, rid, 0, 0, page.rect.width, page.rect.height)
     return len(drawings)
 
 
@@ -542,6 +406,7 @@ def build_layout(
     timeout: int = 180,
 ) -> dict:
     doc = Document()
+    drawing.prepare(doc)
     owned = source is None
     source = source or pymupdf.open(pdf_path)
     text_boxes = 0
