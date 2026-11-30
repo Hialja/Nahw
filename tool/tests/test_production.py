@@ -18,10 +18,12 @@ import shutil
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 from collections import Counter
 from pathlib import Path
 
 import pymupdf
+from docx import Document
 from docx.oxml.ns import qn
 from lxml import etree
 
@@ -279,6 +281,40 @@ class RenderModeTests(unittest.TestCase):
         self.assertEqual(len(root.findall(f".//{{{W_NS}}}drawing")), 0)
 
 
+class Docx2PdfTests(unittest.TestCase):
+    """DOCX -> PDF must use ONLYOFFICE's headless converter."""
+
+    def test_x2t_discovery_honours_env_override(self):
+        from docdesk.cli import _x2t
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "x2t"
+            fake.write_text("not executed")
+            with patch.dict(os.environ, {"X2T_BIN": str(fake)}):
+                self.assertEqual(_x2t(), fake.resolve())
+
+    def test_onlyoffice_roundtrip(self):
+        from docdesk.cli import _x2t
+
+        try:
+            _x2t()
+        except CliError:
+            self.skipTest("ONLYOFFICE x2t is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            docx, pdf = Path(tmp) / "in.docx", Path(tmp) / "out.pdf"
+            document = Document()
+            document.add_paragraph("مرحبا ONLYOFFICE")
+            document.save(docx)
+            args = build_parser().parse_args(
+                ["docx2pdf", str(docx), "-o", str(pdf)]
+            )
+            code = _run(args)
+            self.assertEqual(code, 0)
+            with pymupdf.open(pdf) as rendered:
+                self.assertEqual(len(rendered), 1)
+                self.assertIn("ONLYOFFICE", rendered[0].get_text())
+
+
 class RtlTextTests(unittest.TestCase):
     """Visual PDF order must be converted back to logical RTL order."""
 
@@ -379,9 +415,9 @@ class RtlTextTests(unittest.TestCase):
         self.assertIn("المطلوب", words)
 
     def test_layout_runs_declare_complex_script_font(self):
-        # Word reads w:cs for Arabic. Removing it made LibreOffice's PDF text
-        # layer clean but changed the actual DOCX font and line wrapping, so
-        # the DOCX keeps w:cs and the PDF-export issue is tracked separately.
+        # Word reads w:cs for Arabic. Removing it cleaned up one renderer's
+        # PDF text layer but changed the actual DOCX font and line wrapping, so
+        # the DOCX keeps w:cs.
         pdf = FIXTURE_DIR / "mock_arabic_legal_contract.pdf"
         if not pdf.is_file():
             self.skipTest("contract fixture not present")

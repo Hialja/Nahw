@@ -9,7 +9,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tesseract-ocr \
         tesseract-ocr-ara \
         tesseract-ocr-eng \
-        libreoffice-writer \
         fonts-noto \
         fonts-noto-core \
         curl \

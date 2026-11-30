@@ -47,7 +47,8 @@ def _textbox(para, text, x0, y0, x1, y1, size, bold, italic, color, font,
     if rtl:
         text = _logical_rtl(text)
     # Latin runs need more spare width in Word (accented characters are wider);
-    # wide Arabic boxes wrap and double up in LibreOffice, so keep those tight.
+    # wide Arabic boxes wrap and double up in Word-compatible renderers, so
+    # keep those tight.
     width = max(x1 - x0 + (40.0 if rtl else 160.0), 60.0)
     left = x1 - width if rtl else x0
     drawing.add_textbox(
@@ -158,8 +159,9 @@ def _base_render(page, scale: int = 3) -> Image.Image:
     """Render the page with text and raster images removed, line art kept.
 
     Rendering the real page (instead of redrawing `get_drawings()`) keeps the
-    transparency that lives in Form XObjects and ExtGState. LibreOffice writes
-    DOCX shapes that way, and `get_drawings()` reports those fills as opaque.
+    transparency that lives in Form XObjects and ExtGState. Office writers put
+    background shapes in that form, and `get_drawings()` reports those fills
+    as opaque.
     """
     tmp = pymupdf.open()
     tmp.insert_pdf(page.parent, from_page=page.number, to_page=page.number)

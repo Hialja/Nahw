@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pymupdf
@@ -395,12 +396,116 @@ def cmd_clean(args) -> dict:
     return summary
 
 
-def _soffice() -> str:
-    for name in ("soffice", "libreoffice"):
-        found = shutil.which(name)
-        if found:
-            return found
-    raise CliError("LibreOffice (soffice) is required for DOCX -> PDF")
+def _x2t() -> Path:
+    """Find ONLYOFFICE's headless `x2t` converter."""
+    candidates: list[Path] = []
+    if os.environ.get("X2T_BIN"):
+        candidates.append(Path(os.environ["X2T_BIN"]))
+    found = shutil.which("x2t")
+    if found:
+        candidates.append(Path(found))
+    candidates.extend(
+        [
+            Path("/opt/onlyoffice/desktopeditors/converter/x2t"),
+            Path("/usr/lib/onlyoffice/documentserver/server/FileConverter/bin/x2t"),
+            Path("/usr/bin/x2t"),
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise CliError(
+        "ONLYOFFICE x2t is required for DOCX -> PDF; install ONLYOFFICE "
+        "Desktop Editors or set X2T_BIN to the converter path"
+    )
+
+
+def _all_fonts_js(converter_dir: Path) -> Path:
+    """Locate the font catalogue x2t needs to render Arabic text."""
+    config = converter_dir / "DoctRenderer.config"
+    if config.is_file():
+        try:
+            declared = ET.parse(config).getroot().findtext("allfonts")
+        except ET.ParseError:
+            declared = None
+        if declared:
+            candidate = Path(declared)
+            if not candidate.is_absolute():
+                candidate = (converter_dir / candidate).resolve()
+            if candidate.is_file():
+                return candidate
+    data_home = os.environ.get("XDG_DATA_HOME") or str(
+        Path.home() / ".local" / "share"
+    )
+    candidates = [
+        Path(data_home)
+        / "onlyoffice"
+        / "desktopeditors"
+        / "data"
+        / "fonts"
+        / "AllFonts.js",
+        Path("/opt/onlyoffice/desktopeditors/editors/sdkjs/common/AllFonts.js"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise CliError(
+        "ONLYOFFICE font catalogue (AllFonts.js) was not found; open the "
+        "document once in ONLYOFFICE so it can build the font list"
+    )
+
+
+def _private_x2t(tmp: Path) -> Path:
+    """Copy x2t into a private directory with an absolute-path config.
+
+    Desktop Editors ships a config whose `allfonts` path does not exist on a
+    fresh Linux install. Running the binary in place then fails with
+    `DoctRenderer: error code="open"`. A private copy lets us point every
+    resource at an existing absolute path without touching system files.
+    """
+    real = _x2t()
+    source = real.parent
+    private = tmp / "converter"
+    private.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(real, private / "x2t")
+    for item in source.iterdir():
+        if item.name in {"x2t", "DoctRenderer.config"} or not item.is_file():
+            continue
+        try:
+            os.symlink(item, private / item.name)
+        except OSError:
+            shutil.copy2(item, private / item.name)
+
+    fonts = _all_fonts_js(source)
+    config = source / "DoctRenderer.config"
+    if config.is_file():
+        try:
+            root = ET.parse(config).getroot()
+        except ET.ParseError as exc:
+            raise CliError(f"invalid ONLYOFFICE converter config: {config}") from exc
+        for child in root:
+            if child.text and child.tag != "allfonts":
+                candidate = Path(child.text)
+                if not candidate.is_absolute():
+                    child.text = str((source / candidate).resolve())
+        node = root.find("allfonts")
+        if node is None:
+            node = ET.SubElement(root, "allfonts")
+        node.text = str(fonts)
+    else:
+        install = source.parent
+        root = ET.Element("Settings")
+        for path in (
+            install / "editors/sdkjs/common/Native/native.js",
+            install / "editors/sdkjs/common/Native/jquery_native.js",
+            install / "editors/web-apps/vendor/xregexp/xregexp-all-min.js",
+        ):
+            ET.SubElement(root, "file").text = str(path)
+        ET.SubElement(root, "allfonts").text = str(fonts)
+        ET.SubElement(root, "sdkjs").text = str(install / "editors/sdkjs")
+        ET.SubElement(root, "dictionaries").text = str(install / "dictionaries")
+    ET.ElementTree(root).write(private / "DoctRenderer.config", encoding="utf-8")
+    return private / "x2t"
 
 
 def cmd_docx2pdf(args) -> dict:
@@ -409,37 +514,26 @@ def cmd_docx2pdf(args) -> dict:
         raise CliError(f"file not found: {args.docx}")
     out = Path(args.out).resolve() if args.out else src.with_suffix(".pdf")
     out.parent.mkdir(parents=True, exist_ok=True)
+    out.unlink(missing_ok=True)
 
     with tempfile.TemporaryDirectory() as tmp:
-        # A private profile stops LibreOffice reusing a running instance, which
-        # silently ignores --convert-to and leaves no output behind.
-        profile = Path(tmp) / "profile"
+        x2t = _private_x2t(Path(tmp))
         try:
             proc = subprocess.run(
-                [
-                    _soffice(),
-                    f"-env:UserInstallation=file://{profile}",
-                    "--headless",
-                    "--convert-to",
-                    "pdf",
-                    "--outdir",
-                    tmp,
-                    str(src),
-                ],
+                [str(x2t), str(src), str(out)],
+                cwd=tmp,
                 capture_output=True,
                 text=True,
                 timeout=args.timeout,
             )
         except subprocess.TimeoutExpired as exc:
             raise CliError(
-                f"LibreOffice timed out after {args.timeout}s converting {src}"
+                f"ONLYOFFICE timed out after {args.timeout}s converting {src}"
             ) from exc
-        produced = Path(tmp) / f"{src.stem}.pdf"
-        if proc.returncode != 0 or not produced.is_file():
+        if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
             detail = (proc.stderr or proc.stdout).strip()
-            message = "LibreOffice could not convert the file"
+            message = "ONLYOFFICE could not convert the file"
             raise CliError(message + (f": {detail}" if detail else ""))
-        shutil.move(str(produced), out)
 
     with _open(str(out), max_pages=args.max_pages, max_mb=args.max_mb) as pdf:
         pages = len(pdf)
@@ -552,7 +646,7 @@ def build_parser() -> argparse.ArgumentParser:
     x = sub.add_parser(
         "docx2pdf",
         parents=[common],
-        help="DOCX -> PDF through LibreOffice (for round-trip checks)",
+        help="DOCX -> PDF through ONLYOFFICE (for round-trip checks)",
     )
     x.add_argument("docx")
     x.add_argument("-o", "--out")

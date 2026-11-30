@@ -21,7 +21,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            tesseract-ocr libreoffice-writer fonts-noto
+            tesseract-ocr fonts-noto
       - name: Install Python dependencies
         working-directory: tool
         run: python -m pip install -r requirements.lock
@@ -59,11 +59,6 @@ jobs:
               assert report["coverage"]["status"] == "pass", report
           print("both modes passed the coverage gate inside Docker")
           PY
-      - name: Round-trip both DOCX files back to PDF
-        run: |
-          for mode in layout compatible; do
-            docker run --rm -v /tmp/nahw-ci:/work nahw-docdesk \
-              docx2pdf /work/$mode.docx -o /work/$mode.pdf
-          done
-          test -s /tmp/nahw-ci/layout.pdf
-          test -s /tmp/nahw-ci/compatible.pdf
+      # DOCX -> PDF is an ONLYOFFICE host-side check. The image deliberately
+      # ships no editor; run `docdesk docx2pdf` on a machine with Desktop
+      # Editors installed, or see the round-trip note in tool/README.md.

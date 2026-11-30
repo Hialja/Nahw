@@ -73,8 +73,8 @@ the second OCR pass until that report exists.
 
 ## Install
 
-Requires Python 3.12+, Tesseract 5 with the Arabic model, and LibreOffice for
-DOCX → PDF.
+Requires Python 3.12+, Tesseract 5 with the Arabic model, and ONLYOFFICE Desktop
+Editors for DOCX → PDF.
 
 ```bash
 cd tool
@@ -109,7 +109,7 @@ before delivery. The second converts the DOCX you edited back to PDF.
 
 Both commands fail loudly on a truncated, encrypted, empty or oversized PDF.
 `--password`, `--max-pages`, `--max-mb`, `--timeout` and `--allow-repaired`
-control those limits. Tesseract and LibreOffice calls have a hard timeout, and
+control those limits. Tesseract and ONLYOFFICE calls have a hard timeout, and
 a scanned page with no OCR words is rejected instead of yielding an empty DOCX.
 Non-Docker installs look for `ara.traineddata` in `TESSDATA_PREFIX`, the usual
 system folders and the project folder; if it is missing, the command stops with
@@ -127,8 +127,13 @@ The raw CLI commands are available too:
 .venv/bin/docdesk batch ./incoming --out-dir ./out               # one line per file
 ```
 
-`docx2pdf` needs LibreOffice (`soffice`) on the PATH. Both scripts use a private
-LibreOffice profile, so they also work while the desktop app is open.
+`docx2pdf` uses ONLYOFFICE's headless `x2t` converter. It is found at the usual
+Desktop Editors / Document Server paths, on `PATH`, or at `X2T_BIN`. The tool
+makes a private copy with an absolute-path config, so it works while the editor
+is open and never touches system files. Open a document once in ONLYOFFICE if
+`AllFonts.js` is missing; that file is the font catalogue x2t needs for Arabic.
+The container image only performs PDF → DOCX; DOCX → PDF is a host-side
+ONLYOFFICE step.
 
 Every command prints a JSON summary (page count, OCR pages, text-box/shape or
 paragraph/table counts) so batches can be logged. `batch` prints one JSON line
@@ -163,16 +168,14 @@ per file, continues after a failure, and exits non-zero if any file failed.
    original order; Latin words joined by spaces/hyphens also stay one LTR run,
    so `MOCK DOCUMENT - FOR TESTING ONLY` is not reversed. The coverage gate
    checks whole number groups at runtime and in the fixture tests.
-   Run fonts keep `w:cs` because Word reads it for Arabic. Without it
-   LibreOffice's PDF export has a cleaner text layer, but Arabic falls back to
-   Arial/DejaVu and the line wrapping changes; the DOCX is the deliverable, so
-   that tradeoff is not worth making. The LibreOffice-exported PDF text layer
-   can still duplicate dotted letters (`قانون` -> `ققاننونن`) even though the
-   page image is clean. The page size, margins and page count are kept. The old
-   VML (`w:pict` / `v:shape`) markup is gone:
-   Word Online and mobile Word do not render it reliably. Desktop Word and
-   LibreOffice round-trips are automated; Word Online and mobile Word still
-   need the manual check below.
+   Run fonts keep `w:cs` because Word reads it for Arabic. Removing it only
+   cleaned up a third-party renderer's PDF text layer while making Arabic fall
+   back to Arial/DejaVu and changing line wrapping; the DOCX is the deliverable,
+   so that tradeoff is not worth making. The page size, margins and page count
+   are kept. The old VML (`w:pict` / `v:shape`) markup is gone: Word Online and
+   mobile Word do not render it reliably. ONLYOFFICE round-trips are automated
+   where `x2t` is installed; Word Desktop, Online and mobile still need the
+   manual check below.
 4. **Scans go through OCR first.** When the text layer is broken, Tesseract words
    are clustered into lines and each line becomes one positioned text box.
 
@@ -210,7 +213,7 @@ slightly.
    Latin-dropped cells are re-read from a tight crop. Cell rows use the same
    RTL/LTR ordering as body lines, so `Dossier n°` does not become `n° Dossier`.
 5. **Write.** A DOCX with `w:bidi`, `w:rtl`, `w:szCs`, and `w:bidiVisual` so
-   Word, LibreOffice, and Google Docs all open it right-to-left.
+   Word, ONLYOFFICE, and Word Online all open it right-to-left.
 
 Scanned PDFs are detected automatically (`no text layer`) and go straight to
 OCR. `--force-ocr` forces that path even when a text layer exists.
@@ -221,18 +224,17 @@ Automated checks cover editable-word coverage, whole number-group order at
 runtime and in fixtures (a reversed `18642/2026` still scores 100% as unordered
 words), Latin phrase order, absence of Arabic presentation forms, schema-valid
 WordprocessingML (the ECMA-376 schemas are vendored in `tests/schemas`, so the
-test runs by default), no VML in either mode, a LibreOffice round-trip in both
-modes, and `w:cs` on Arabic runs. The LibreOffice PDF text-layer duplication is
-a known separate issue. They cannot open Word Online or Word Mobile from here.
-Before calling either file ready,
-open **both** DOCX outputs in:
+test runs by default), no VML in either mode, an ONLYOFFICE round-trip when
+`x2t` is installed, and `w:cs` on Arabic runs. They cannot open Word Online or
+Word Mobile from here. Before calling either file ready, open **both** DOCX
+outputs in:
 
-1. Word Desktop — layout should be near-identical to the PDF; compatible should
-   reflow cleanly in RTL.
-2. Word Online — layout must open and show the text; small spacing differences
+1. ONLYOFFICE Desktop Editors — layout should be near-identical to the PDF;
+   compatible should reflow cleanly in RTL.
+2. Word Desktop — same expectation; this is the client's actual target.
+3. Word Online — layout must open and show the text; small spacing differences
    are expected. Compatible should open with normal paragraphs/tables.
-3. Word Mobile — same expectation; flag any file that fails to open.
-4. LibreOffice — already round-tripped in CI, but recheck the delivered copy.
+4. Word Mobile — same expectation; flag any file that fails to open.
 
 ## Limits (tell the client these)
 
@@ -297,9 +299,10 @@ Done:
   Arabic presentation forms, preserves Latin punctuation in French text, and
   orders table-cell words with the same RTL/LTR logic as body lines. Arabic runs
   keep `w:cs` so Word uses Noto Naskh Arabic.
-- `tests/`, CI across Python 3.12–3.14, a Docker job that converts both modes
-  and round-trips them to PDF, pinned `requirements.lock`, `.gitignore`, and a
-  tessdata download script that fetches the accurate `tessdata_best` models.
+- `tests/`, CI across Python 3.12–3.14, a Docker job that converts both modes,
+  pinned `requirements.lock`, `.gitignore`, and a tessdata download script that
+  fetches the accurate `tessdata_best` models. ONLYOFFICE round-trips are a
+  host-side check because the container image does not ship the editor.
   CI uses that script instead of the smaller apt language packs.
 - A page where OCR yields no words now fails loudly instead of producing an
   empty DOCX.
@@ -309,9 +312,8 @@ Still required before an accuracy claim or unattended production use:
 - 20–30 real scans with ground truth; measure OCR word recall/precision and
   number accuracy, then tune preprocessing and the two-pass merge against that
   set. The current OCR smoke test only proves the path runs.
-- A safe fix for LibreOffice's PDF-export text-layer duplication that does not
-  remove `w:cs` from the DOCX. The page image is correct; only copy/search is
-  affected.
+- A repeatable CI job that installs ONLYOFFICE Desktop Editors so the
+  round-trip check runs on every push, not only on a machine with the editor.
 - Embed or pin a known client-side Arabic font and measure text-box width with
   the font metrics; the current fixed slack assumes Noto Naskh Arabic.
 - Diagnose the remaining RTL punctuation placement and overlapping date boxes.
@@ -334,6 +336,6 @@ Still required before an accuracy claim or unattended production use:
 | `docx2pdf.sh` | Step 2: edited DOCX -> PDF |
 | `tests/` | Regression tests (`python -m unittest discover -s tests -v`) |
 | `tests/schemas/` | Vendored ECMA-376 schemas for the default strict WML validation |
-| `Dockerfile` | Pinned Python + Tesseract + LibreOffice + Noto Arabic font |
+| `Dockerfile` | Pinned Python + Tesseract + Noto Arabic font for PDF → DOCX |
 | `requirements.lock` | Exact dependency versions |
 | `download-tessdata.sh` | Fetches `ara` and `eng` Tesseract models (not committed) |

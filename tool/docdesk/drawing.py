@@ -2,7 +2,7 @@
 
 Word Online and mobile Word do not render legacy VML (``w:pict``/``v:shape``).
 Every shape here is a ``w:drawing`` with ``wp:anchor``, which Word Desktop,
-Word Online and LibreOffice all understand. Geometry is given in PDF points
+Word Online and ONLYOFFICE all understand. Geometry is given in PDF points
 relative to the page, so the existing PDF-coordinate pipeline stays unchanged.
 """
 
@@ -104,9 +104,9 @@ def _text_paragraph(text: str, size: float, bold: bool, italic: bool,
     run = etree.SubElement(para, f"{{{W}}}r")
     rpr = etree.SubElement(run, f"{{{W}}}rPr")
     rfonts = etree.SubElement(rpr, f"{{{W}}}rFonts")
-    # Word uses w:cs for complex-script runs. Omitting it makes LibreOffice's
-    # PDF text layer clean, but Arabic then falls back to Arial/DejaVu there
-    # and wraps differently. The DOCX is the deliverable, so keep w:cs.
+    # Word uses w:cs for complex-script runs. Omitting it cleaned up one
+    # renderer's PDF text layer, but Arabic then fell back to Arial/DejaVu and
+    # wrapped differently. The DOCX is the deliverable, so keep w:cs.
     for attr in ("ascii", "hAnsi", "cs", "eastAsia"):
         rfonts.set(qn(f"w:{attr}"), font)
     if bold:

@@ -52,7 +52,7 @@ text boxes, `compatible` uses ordinary Word paragraphs and tables.
 | `tool/` | **`docdesk`** — the converter itself. See `tool/README.md` |
 | `tool/pdf2docx.sh` | Step 1: PDF -> DOCX, with text preview and visual check |
 | `tool/docx2pdf.sh` | Step 2: edited DOCX -> PDF |
-| `tool/Dockerfile` | Pinned environment: Python, Tesseract, LibreOffice, Noto Arabic font |
+| `tool/Dockerfile` | Pinned environment: Python, Tesseract, Noto Arabic font (PDF → DOCX) |
 | `tool/tests/` | Regression tests for coverage, bad input, both render modes and schema validity |
 | `.github/workflows/ci.yml` | Tests on Python 3.12–3.14 plus a Docker build |
 | `Nahw-Office-Pilot.pdf` | **Ready to send** — 2 pages: the offer + the before/after proof. Regenerate with `tool/.venv/bin/python make-pilot.py`. |

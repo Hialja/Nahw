@@ -69,23 +69,11 @@ OUT_DIR="$(cd "$(dirname "$OUT")" && pwd)"
 OUT_NAME="$(basename "$OUT")"
 OUT_STEM="${OUT_NAME%.*}"
 CHECK="$OUT_DIR/${OUT_STEM}-check.pdf"
-GENERATED="$OUT_DIR/${OUT_STEM}.pdf"
-if command -v soffice >/dev/null 2>&1; then
-  PROFILE="$(mktemp -d)"
-  trap 'rm -rf "$PROFILE"' EXIT
-  rm -f "$GENERATED"
-  (cd "$OUT_DIR" && timeout 120 soffice \
-    -env:UserInstallation=file://"$PROFILE" \
-    --headless --convert-to pdf --outdir "$OUT_DIR" "$OUT" >/dev/null 2>&1) || true
-  if [ -f "$GENERATED" ]; then
-    mv -f "$GENERATED" "$CHECK"
-    echo "Visual check PDF: $CHECK"
-    echo "Open the original PDF and this one side by side."
-  else
-    echo "Could not render the check PDF (LibreOffice issue)."
-  fi
+if "$BIN" docx2pdf "$OUT" -o "$CHECK" --timeout 120 >/dev/null 2>&1; then
+  echo "Visual check PDF: $CHECK"
+  echo "Open the original PDF and this one side by side."
 else
-  echo "LibreOffice not found - skipping the visual check."
+  echo "Could not render the check PDF (ONLYOFFICE x2t issue)."
 fi
 
 echo
