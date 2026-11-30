@@ -136,6 +136,28 @@ def tidy_spacing(text: str) -> str:
     return text.strip()
 
 
+def normalize_presentation_forms(text: str) -> str:
+    """Expand Arabic presentation forms without decomposing other scripts.
+
+    Layout mode uses NFKC on individual glyphs. Compatible mode used NFC, so
+    PDF words such as ﻗﺎﻧﻮﻧﻴﺔ stayed in presentation forms and could not be found
+    by Word search, spell-check or CAT tools.
+    """
+    out = []
+    for ch in text:
+        cp = ord(ch)
+        if 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFF:
+            out.append(unicodedata.normalize("NFKC", ch))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def clean_text(text: str) -> str:
     text = strip_bidi(unicodedata.normalize("NFC", text))
-    return tidy_spacing(normalize_arabic_punct(text))
+    text = normalize_presentation_forms(text)
+    # A French sentence containing one Arabic comma must keep its Latin
+    # punctuation. Only repair punctuation when Arabic letters dominate.
+    if arabic_ratio(text) >= 0.5:
+        text = normalize_arabic_punct(text)
+    return tidy_spacing(text)

@@ -8,6 +8,7 @@ editable delivery: did the words survive as editable DOCX text?
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -79,6 +80,52 @@ def docx_words(path: str | Path) -> list[str]:
     return words
 
 
+NUMBER_GROUP_RE = re.compile(r"\d+(?:[/.\-:,]\d+)+")
+
+
+def source_number_groups(doc: pymupdf.Document) -> list[str]:
+    """Whole number groups in PDF reading order."""
+    groups: list[str] = []
+    for page in doc:
+        groups.extend(NUMBER_GROUP_RE.findall(page.get_text("text")))
+    return groups
+
+
+def docx_number_groups(path: str | Path) -> list[str]:
+    """Whole number groups, read per paragraph or text box.
+
+    Joining every w:t in document.xml glues adjacent boxes into
+    `48,50048,500`; number groups must be measured one paragraph at a time.
+    """
+    doc = Document(str(path))
+    boxes = list(doc.element.body.iter(qn("w:txbxContent")))
+    paragraphs = (
+        [p for box in boxes for p in box.iter(qn("w:p"))]
+        if boxes
+        else list(doc.element.body.iter(qn("w:p")))
+    )
+    groups: list[str] = []
+    for para in paragraphs:
+        text = "".join(t.text or "" for t in para.iter(qn("w:t")))
+        groups.extend(NUMBER_GROUP_RE.findall(text))
+    return groups
+
+
+def compare_number_groups(source: list[str], editable: list[str]) -> dict:
+    """Order-sensitive number check that unordered word coverage misses."""
+    src = Counter(source)
+    got = Counter(editable)
+    missing = src - got
+    extra = got - src
+    return {
+        "status": "pass" if not missing and not extra else "fail",
+        "source_count": sum(src.values()),
+        "editable_count": sum(got.values()),
+        "missing": [group for group, _ in missing.most_common()],
+        "extra": [group for group, _ in extra.most_common()],
+    }
+
+
 def measure(source: list[str], editable: list[str]) -> dict:
     # Split script/digit runs first: PyMuPDF emits "نوفمبر24" as one word while
     # the DOCX correctly holds two boxes. Keep single digits: dropping them
@@ -104,12 +151,14 @@ def write_report(
     *,
     low_confidence: list[dict] | None = None,
     numbers: list[str] | None = None,
+    number_groups: dict | None = None,
     pages: int | None = None,
     mode: str | None = None,
 ) -> dict:
     """Write one JSON review report next to the converted file."""
     report = {
         "coverage": coverage,
+        "number_groups": number_groups or {},
         "low_confidence": low_confidence or [],
         "numbers": numbers or [],
         "pages": pages,

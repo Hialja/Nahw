@@ -27,7 +27,13 @@ from lxml import etree
 
 from docdesk.clean import DEFAULT_FONT
 from docdesk.cli import CliError, _open, _tessdata, build_parser
-from docdesk.coverage import docx_words, measure, normalise, source_words
+from docdesk.coverage import (
+    compare_number_groups,
+    docx_words,
+    measure,
+    normalise,
+    source_words,
+)
 from docdesk.docxbuild import build
 from docdesk.layout import (
     FAINT_OPACITY,
@@ -37,7 +43,7 @@ from docdesk.layout import (
     build_layout,
 )
 from docdesk.ocr import OcrFailure, Line, Para, elements_from_text_page, require_languages
-from docdesk.pdftext import mark_tokens, split_tokens
+from docdesk.pdftext import clean_text, mark_tokens, split_tokens
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 VML_NS = "urn:schemas-microsoft-com:vml"
@@ -84,12 +90,8 @@ def find_naskh_font() -> Path | None:
 NUMBER_GROUP_RE = re.compile(r"\d+(?:[/.\-:,]\d+)+")
 
 
-def number_groups_in_docx(path: Path) -> list[str]:
-    """Whole number groups, read one paragraph/text box at a time.
-
-    Joining every w:t in document.xml would glue adjacent boxes into
-    `48,50048,500`; number groups must be compared per paragraph.
-    """
+def docx_paragraph_texts(path: Path) -> list[str]:
+    """Text one paragraph/text box at a time, without gluing adjacent boxes."""
     root = document_root(path)
     boxes = list(root.iter(f"{{{W_NS}}}txbxContent"))
     paragraphs = (
@@ -97,11 +99,28 @@ def number_groups_in_docx(path: Path) -> list[str]:
         if boxes
         else list(root.iter(f"{{{W_NS}}}p"))
     )
+    return [
+        "".join(t.text or "" for t in para.iter(f"{{{W_NS}}}t"))
+        for para in paragraphs
+    ]
+
+
+def number_groups_in_docx(path: Path) -> list[str]:
+    """Whole number groups, read one paragraph/text box at a time."""
     groups: list[str] = []
-    for para in paragraphs:
-        text = "".join(t.text or "" for t in para.iter(f"{{{W_NS}}}t"))
+    for text in docx_paragraph_texts(path):
         groups.extend(NUMBER_GROUP_RE.findall(text))
     return groups
+
+
+def presentation_forms_in_docx(path: Path) -> list[str]:
+    root = document_root(path)
+    text = "".join(t.text or "" for t in root.iter(f"{{{W_NS}}}t"))
+    return [
+        ch
+        for ch in text
+        if 0xFB50 <= ord(ch) <= 0xFDFF or 0xFE70 <= ord(ch) <= 0xFEFF
+    ]
 
 
 def make_pdf(path: Path, lines: list[str], *, faint: bool = False) -> None:
@@ -162,6 +181,12 @@ class CoverageTests(unittest.TestCase):
         result = measure(["نوفمبر24", "جانفي10"], ["نوفمبر", "24", "جانفي", "10"])
         self.assertEqual(result["coverage"], 100.0)
         self.assertEqual(result["missing_count"], 0)
+
+    def test_reversed_number_group_fails_runtime_check(self):
+        result = compare_number_groups(["18642/2026"], ["2026/18642"])
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["missing"], ["18642/2026"])
+        self.assertEqual(result["extra"], ["2026/18642"])
 
     def test_single_digits_are_not_ignored(self):
         # A digit-only token is a real legal value, not a single-letter token
@@ -298,6 +323,39 @@ class RtlTextTests(unittest.TestCase):
         self.assertTrue(found)
         self.assertIn("2026/11/24", found[0])
 
+    def test_layout_footer_latin_phrase_keeps_its_order_and_a_space(self):
+        pdf = FIXTURE_DIR / "mock_arabic_court_judgment.pdf"
+        if not pdf.is_file():
+            self.skipTest("judgment fixture not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.docx"
+            build_layout(str(pdf), str(out), no_ocr=True)
+            texts = [
+                "".join(t.text or "" for t in tc.iter(qn("w:t")))
+                for tc in document_root(out).iter(f"{{{W_NS}}}txbxContent")
+            ]
+        footers = [t for t in texts if "MOCK DOCUMENT" in t]
+        self.assertTrue(footers)
+        self.assertIn("MOCK DOCUMENT - FOR TESTING ONLY", footers[0])
+        self.assertIn("له MOCK DOCUMENT", footers[0])
+        self.assertNotIn("لهMOCK", footers[0])
+
+    def test_compatible_footer_keeps_page_number_after_arabic_label(self):
+        pdf = FIXTURE_DIR / "mock_arabic_legal_case_report.pdf"
+        if not pdf.is_file():
+            self.skipTest("case-report fixture not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.docx"
+            args = build_parser().parse_args(
+                ["pdf2docx", str(pdf), "-o", str(out), "--no-ocr",
+                 "--mode", "compatible"]
+            )
+            code = _run(args)
+            text = "\n".join(docx_paragraph_texts(out))
+        self.assertEqual(code, 0)
+        self.assertIn("صفحة 1 من 4", text)
+        self.assertIn("MOCK DOCUMENT - FOR TESTING ONLY", text)
+
     def test_mostly_latin_span_keeps_accented_words(self):
         pdf = FIXTURE_DIR / "mock_sworn_translator_file.pdf"
         if not pdf.is_file():
@@ -419,11 +477,13 @@ class RealFixtureTests(unittest.TestCase):
         parser = build_parser()
         for name in FIXTURES:
             source_groups: list[str] = []
+            source_text: list[str] = []
             with pymupdf.open(FIXTURE_DIR / name) as pdf:
                 for page in pdf:
-                    source_groups.extend(
-                        NUMBER_GROUP_RE.findall(page.get_text("text"))
-                    )
+                    text = page.get_text("text")
+                    source_text.append(text)
+                    source_groups.extend(NUMBER_GROUP_RE.findall(text))
+            source = "\n".join(source_text)
             for mode in ("layout", "compatible"):
                 with self.subTest(fixture=name, mode=mode), tempfile.TemporaryDirectory() as tmp:
                     out = Path(tmp) / "out.docx"
@@ -450,6 +510,12 @@ class RealFixtureTests(unittest.TestCase):
                     self.assertEqual(
                         Counter(number_groups_in_docx(out)), Counter(source_groups)
                     )
+                    self.assertFalse(presentation_forms_in_docx(out))
+                    docx_text = "\n".join(docx_paragraph_texts(out))
+                    if "MOCK DOCUMENT - FOR TESTING ONLY" in source:
+                        self.assertIn(
+                            "MOCK DOCUMENT - FOR TESTING ONLY", docx_text
+                        )
 
     def test_faint_word_rule_keeps_real_content(self):
         # The old 70%-letter-overlap rule deleted مدني and وأربعين because
@@ -489,6 +555,61 @@ class RealFixtureTests(unittest.TestCase):
 
 
 class TextModeTests(unittest.TestCase):
+    def test_mixed_arabic_latin_word_is_split_by_character_position(self):
+        pdf = FIXTURE_DIR / "mock_arabic_court_judgment.pdf"
+        if not pdf.is_file():
+            self.skipTest("judgment fixture not present")
+        # Use the CLI so faint-word filtering and scaling match production.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.docx"
+            args = build_parser().parse_args(
+                ["pdf2docx", str(pdf), "-o", str(out), "--no-ocr",
+                 "--mode", "compatible"]
+            )
+            code = _run(args)
+            text = "\n".join(docx_paragraph_texts(out))
+        self.assertEqual(code, 0)
+        self.assertIn("صفحة 1 MOCK DOCUMENT", text)
+
+    def test_round_stamp_letters_are_read_in_order(self):
+        pdf = FIXTURE_DIR / "mock_sworn_translator_file.pdf"
+        if not pdf.is_file():
+            self.skipTest("translator fixture not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.docx"
+            args = build_parser().parse_args(
+                ["pdf2docx", str(pdf), "-o", str(out), "--no-ocr",
+                 "--mode", "compatible"]
+            )
+            code = _run(args)
+            text = "\n".join(docx_paragraph_texts(out))
+        self.assertEqual(code, 0)
+        self.assertIn("\nT R A D U C T R I C E A S S E R M E N T É E\n", text)
+        self.assertIn("\nR I M B E N Y O U S S E F\n", text)
+
+    def test_arabic_parenthesised_date_keeps_order(self):
+        pdf = FIXTURE_DIR / "mock_sworn_translator_file.pdf"
+        if not pdf.is_file():
+            self.skipTest("translator fixture not present")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.docx"
+            args = build_parser().parse_args(
+                ["pdf2docx", str(pdf), "-o", str(out), "--no-ocr",
+                 "--mode", "compatible"]
+            )
+            code = _run(args)
+            text = "\n".join(docx_paragraph_texts(out))
+        self.assertEqual(code, 0)
+        self.assertIn("(14/03/1991) مكان الولادة", text)
+        self.assertNotIn("من E شهر", text)
+
+    def test_presentation_forms_and_french_punctuation(self):
+        self.assertEqual(clean_text("ﻗﺎﻧﻮﻧﻴﺔ"), "قانونية")
+        self.assertEqual(
+            clean_text("Je soussignée, Rim BEN YOUSSEF,"),
+            "Je soussignée, Rim BEN YOUSSEF,",
+        )
+
     def test_digital_page_keeps_word_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             pdf = Path(tmp) / "table.pdf"

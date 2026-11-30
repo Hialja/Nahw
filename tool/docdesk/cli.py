@@ -16,7 +16,15 @@ import pymupdf
 
 from . import __version__
 from .clean import DEFAULT_FONT, clean_docx
-from .coverage import docx_words, measure, source_words, write_report
+from .coverage import (
+    compare_number_groups,
+    docx_number_groups,
+    docx_words,
+    measure,
+    source_number_groups,
+    source_words,
+    write_report,
+)
 from .docxbuild import build
 from .layout import build_layout
 from .ocr import (
@@ -162,10 +170,17 @@ def _report_and_check(
         # Layout OCR has no element list to scan for numbers; read them back
         # from the DOCX so the reviewer still gets the numeric checklist.
         numbers = numbers or _numbers(words=editable)
+        number_groups = {
+            "status": "not_applicable",
+            "reason": "OCR pages have no source number groups",
+        }
     else:
         coverage = measure(source_words(doc), editable)
         coverage["status"] = (
             "pass" if coverage["coverage"] >= args.min_coverage else "fail"
+        )
+        number_groups = compare_number_groups(
+            source_number_groups(doc), docx_number_groups(out)
         )
 
     report_path = args.report or str(Path(out).with_name(Path(out).stem + ".report.json"))
@@ -174,11 +189,13 @@ def _report_and_check(
         coverage,
         low_confidence=low_confidence,
         numbers=numbers,
+        number_groups=number_groups,
         pages=doc.page_count,
         mode=mode,
     )
     return {
         "coverage": coverage,
+        "number_groups": number_groups,
         "report": report_path,
         "low_confidence_count": len(low_confidence),
         "numbers_flagged": len(numbers),
@@ -304,6 +321,17 @@ def cmd_pdf2docx(args) -> dict:
                 summary["warning"] = message
             else:
                 raise CliError(message, exit_code=4, summary=summary)
+
+        numbers_check = summary["number_groups"]
+        if numbers_check["status"] == "fail":
+            missing = ", ".join(numbers_check["missing"][:5]) or "none"
+            extra = ", ".join(numbers_check["extra"][:5]) or "none"
+            raise CliError(
+                "number groups differ from the source "
+                f"(missing: {missing}; extra: {extra})",
+                exit_code=5,
+                summary=summary,
+            )
         return summary
     except OcrFailure as exc:
         raise CliError(str(exc), exit_code=6) from exc

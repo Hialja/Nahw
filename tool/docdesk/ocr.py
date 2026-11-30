@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import statistics
+import unicodedata
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -55,6 +56,7 @@ class Line:
     size_pt: float
     confidence: float | None = None
     low_words: list[str] = field(default_factory=list)
+    standalone: bool = False
 
 
 @dataclass
@@ -268,24 +270,62 @@ def _merge_passes(primary: list[dict], secondary: list[dict]) -> list[dict]:
     return out
 
 
+def _gap(a: dict, b: dict) -> float:
+    """Horizontal whitespace between two word boxes."""
+    return max(0.0, max(a["x0"], b["x0"]) - min(a["x1"], b["x1"]))
+
+
 def _order_row(row: list[dict]) -> list[dict]:
     """Put words in logical order.
 
     An RTL line reads right-to-left, so it is sorted by descending x. A Latin
     run embedded in it must keep its own left-to-right order, so contiguous
-    Latin-only tokens are reversed back.
+    Latin tokens are reversed back. A number next to Arabic stays in the RTL
+    flow (`صفحة 1`), while a number tight against a Latin word joins that Latin
+    run (`Dossier n° 2026/0457`).
     """
     sample = " ".join(w["text"] for w in row)
     if not _rtl(sample):
         return sorted(row, key=lambda w: w["x0"])
 
     ordered = sorted(row, key=lambda w: -w["x0"])
+    classes: list[str] = []
+    for word in ordered:
+        if ARABIC_RE.search(word["text"]):
+            classes.append("rtl")
+        elif re.search(r"[A-Za-z]", word["text"]):
+            classes.append("ltr")
+        else:
+            classes.append("num")
+
+    h = statistics.median(w["y1"] - w["y0"] for w in ordered) or 10.0
+    for i, cls in enumerate(classes):
+        if cls != "num":
+            continue
+        left = i - 1
+        while left >= 0 and classes[left] == "num":
+            left -= 1
+        right = i + 1
+        while right < len(ordered) and classes[right] == "num":
+            right += 1
+        left_gap = _gap(ordered[left], ordered[i]) if left >= 0 else float("inf")
+        right_gap = _gap(ordered[i], ordered[right]) if right < len(ordered) else float("inf")
+        nearest = left if left_gap <= right_gap else right
+        if (
+            0 <= nearest < len(ordered)
+            and classes[nearest] == "ltr"
+            and min(left_gap, right_gap) <= h * 0.75
+        ):
+            classes[i] = "ltr"
+        else:
+            classes[i] = "rtl"
+
     out: list[dict] = []
     i = 0
     while i < len(ordered):
-        if not ARABIC_RE.search(ordered[i]["text"]):
+        if classes[i] == "ltr":
             j = i
-            while j < len(ordered) and not ARABIC_RE.search(ordered[j]["text"]):
+            while j < len(ordered) and classes[j] == "ltr":
                 j += 1
             out.extend(reversed(ordered[i:j]))
             i = j
@@ -295,9 +335,90 @@ def _order_row(row: list[dict]) -> list[dict]:
     return out
 
 
+def _stamp_lines(words: list[dict], dpi: int) -> tuple[list[Line], list[dict]]:
+    """Pull single letters on a curved stamp out of the normal line flow.
+
+    A round seal is encoded as one word per character along an arc. Clustering
+    those by row scatters them into `C T R I C E ...` across several lines.
+    Nearby single letters form one component; reading each component by x keeps
+    the stamp phrase in order while leaving every letter editable.
+    """
+    singles = [
+        (i, word)
+        for i, word in enumerate(words)
+        if len(strip_bidi(word["text"]).strip()) == 1
+        and strip_bidi(word["text"]).strip().isalpha()
+        and not ARABIC_RE.search(word["text"])
+    ]
+    if len(singles) < 8:
+        return [], words
+
+    parent = list(range(len(singles)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def join(i: int, j: int) -> None:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    h = statistics.median(w["y1"] - w["y0"] for _, w in singles) or 10.0
+    for a in range(len(singles)):
+        wa = singles[a][1]
+        for b in range(a + 1, len(singles)):
+            wb = singles[b][1]
+            dx = max(0.0, max(wa["x0"], wb["x0"]) - min(wa["x1"], wb["x1"]))
+            dy = max(0.0, max(wa["y0"], wb["y0"]) - min(wa["y1"], wb["y1"]))
+            if max(dx, dy) <= h:
+                join(a, b)
+
+    groups: dict[int, list[dict]] = {}
+    for idx, (_, word) in enumerate(singles):
+        groups.setdefault(find(idx), []).append(word)
+
+    stamp_ids: set[int] = set()
+    lines: list[Line] = []
+    for group in groups.values():
+        if len(group) < 8:
+            continue
+        stamp_ids.update(id(word) for word in group)
+        ordered = sorted(group, key=lambda w: w["x0"])
+        lines.append(
+            Line(
+                text=" ".join(clean_text(w["text"]) for w in ordered),
+                bbox=union(
+                    (w["x0"], w["y0"], w["x1"], w["y1"]) for w in ordered
+                ),
+                size_pt=statistics.median(
+                    w["y1"] - w["y0"] for w in ordered
+                )
+                * 72
+                / dpi
+                * GLYPH_HEIGHT_TO_PT,
+                confidence=min(w.get("confidence", 100.0) for w in ordered),
+                low_words=[
+                    w["text"]
+                    for w in ordered
+                    if w.get("confidence", 100.0) < 30
+                ],
+                standalone=True,
+            )
+        )
+    if not stamp_ids:
+        return [], words
+    return lines, [word for word in words if id(word) not in stamp_ids]
+
+
 def _cluster_lines(words: list[dict], dpi: int) -> list[Line]:
     if not words:
         return []
+    stamp, words = _stamp_lines(words, dpi)
+    if not words:
+        return stamp
     heights = sorted(w["y1"] - w["y0"] for w in words)
     h = heights[len(heights) // 2] or 10
 
@@ -328,13 +449,15 @@ def _cluster_lines(words: list[dict], dpi: int) -> list[Line]:
                 low_words=[w["text"] for w in row if w.get("confidence", 100.0) < 30],
             )
         )
+    if stamp:
+        lines = sorted(stamp + lines, key=lambda line: line.bbox[1])
     return lines
 
 
 def _paragraphs(lines: list[Line]) -> list[Para]:
     paras: list[Para] = []
     for line in lines:
-        if paras:
+        if paras and not line.standalone and not paras[-1].lines[-1].standalone:
             prev = paras[-1].lines[-1]
             gap = line.bbox[1] - prev.bbox[3]
             h = prev.bbox[3] - prev.bbox[1]
@@ -567,8 +690,10 @@ def ocr_page(
             if best:
                 buckets.setdefault(best, []).append(w)
         for (r, c), ws in buckets.items():
-            ws.sort(key=lambda w: -w["x0"])
-            grid[r][c] = _cell_order(clean_text(" ".join(w["text"] for w in ws)))
+            ordered = _order_row(ws)
+            grid[r][c] = _cell_order(
+                clean_text(" ".join(w["text"] for w in ordered))
+            )
 
         # Cells are small and isolated, and page-level OCR tends to drop their
         # short contents (a number, a lone code). Every cell is re-read from a
@@ -654,6 +779,140 @@ def _is_faint_word(bbox, text: str, faint) -> bool:
     return False
 
 
+def _inside_box(box, x: float, y: float) -> bool:
+    return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+
+def _page_chars(page: pymupdf.Page) -> list[dict]:
+    chars: list[dict] = []
+    for block in page.get_text("rawdict")["blocks"]:
+        if block["type"] != 0:
+            continue
+        for line in block["lines"]:
+            for span in line["spans"]:
+                chars.extend(span["chars"])
+    return chars
+
+
+def _split_mixed_script_word(word: dict, words: list[dict], chars: list[dict]):
+    """Split `صفحةMOCK` into positioned `صفحة` and `MOCK` words.
+
+    PyMuPDF sometimes merges a Latin and an Arabic run into one word box that
+    spans the whole footer. Sorting that box as one token puts MOCK at the
+    wrong end. Character boxes let us recover each script run's real position.
+    """
+    raw = word["raw"]
+    if not ARABIC_RE.search(raw) or not (
+        re.search(r"[A-Za-z]", raw) or re.search(r"\d", raw)
+    ):
+        return [word]
+    x0, y0, x1, y1 = word["x0"], word["y0"], word["x1"], word["y1"]
+    area = max(x1 - x0, 1.0) * max(y1 - y0, 1.0)
+    assigned: list[dict] = []
+    for char in chars:
+        ch = strip_bidi(unicodedata.normalize("NFKC", char["c"]))
+        if not ch.strip():
+            continue
+        cx = (char["bbox"][0] + char["bbox"][2]) / 2
+        cy = (char["bbox"][1] + char["bbox"][3]) / 2
+        if not _inside_box((x0, y0, x1, y1), cx, cy):
+            continue
+        # Oversized decorative glyphs (a stamp's E) can share the box centre
+        # without belonging to this word.
+        if (char["bbox"][3] - char["bbox"][1]) > (y1 - y0) * 1.8:
+            continue
+        # A character inside a smaller word box belongs to that word, not to
+        # this oversized mixed word (e.g. DOCUMENT inside صفحةMOCK's box).
+        if any(
+            other is not word
+            and _inside_box((other["x0"], other["y0"], other["x1"], other["y1"]), cx, cy)
+            and (other["x1"] - other["x0"]) * (other["y1"] - other["y0"]) < area
+            for other in words
+        ):
+            continue
+        assigned.append(char)
+    if not assigned:
+        return [word]
+
+    norms = [strip_bidi(unicodedata.normalize("NFKC", c["c"])) for c in assigned]
+    groups: list[tuple[str | None, list[dict]]] = []
+    for idx, char in enumerate(assigned):
+        ch = norms[idx]
+        klass = "rtl" if ARABIC_RE.search(ch) else ("ltr" if ch.isalnum() else None)
+        # A separator between digits is part of that number group, not a
+        # neutral token that can be attached to the wrong side of the line.
+        if (
+            klass is None
+            and ch in {"/", ".", "-", ":", ",", "%"}
+            and idx > 0
+            and idx + 1 < len(norms)
+            and norms[idx - 1].isdigit()
+            and norms[idx + 1].isdigit()
+        ):
+            klass = "ltr"
+        # Neutral marks get their own group. Attaching them to whatever run
+        # happens to be current gave `الولادة(` a box from x=70 to x=506 and
+        # put the date back in front of the Arabic word.
+        if klass is None or not groups or groups[-1][0] != klass:
+            groups.append((klass, [char]))
+        else:
+            groups[-1][1].append(char)
+
+    h = statistics.median(c["bbox"][3] - c["bbox"][1] for c in assigned) or 10.0
+    script_groups = [i for i, (klass, _) in enumerate(groups) if klass is not None]
+    kept: list[tuple[str | None, list[dict]]] = []
+    for klass, members in groups:
+        if klass is not None:
+            kept.append((klass, members))
+            continue
+        best, best_d = None, None
+        for j in script_groups:
+            for other in groups[j][1]:
+                for c in members:
+                    dx = max(
+                        0.0,
+                        max(c["bbox"][0], other["bbox"][0])
+                        - min(c["bbox"][2], other["bbox"][2]),
+                    )
+                    dy = max(
+                        0.0,
+                        max(c["bbox"][1], other["bbox"][1])
+                        - min(c["bbox"][3], other["bbox"][3]),
+                    )
+                    d = max(dx, dy)
+                    if best_d is None or d < best_d:
+                        best, best_d = j, d
+        if best is not None and best_d <= h * 1.2:
+            groups[best][1].extend(members)
+        else:
+            kept.append((klass, members))
+    groups = kept
+    if len(groups) < 2:
+        return [word]
+
+    parts = []
+    for klass, group in groups:
+        group = sorted(
+            group,
+            key=lambda c: c["bbox"][0] if klass == "ltr" else -c["bbox"][2],
+        )
+        text = "".join(
+            strip_bidi(unicodedata.normalize("NFKC", c["c"])) for c in group
+        )
+        if not text.strip():
+            continue
+        parts.append(
+            {
+                "raw": text,
+                "x0": min(c["bbox"][0] for c in group),
+                "y0": min(c["bbox"][1] for c in group),
+                "x1": max(c["bbox"][2] for c in group),
+                "y1": max(c["bbox"][3] for c in group),
+            }
+        )
+    return parts or [word]
+
+
 def elements_from_text_page(
     page: pymupdf.Page, dpi: int = 300, faint=None
 ) -> list[Element]:
@@ -666,25 +925,39 @@ def elements_from_text_page(
     scale = dpi / 72.0
     if faint is None:
         faint = _faint_regions(page)
-    words: list[dict] = []
+    raw_words: list[dict] = []
     # Start from PDF *words*, not spans. A single span can contain an Arabic
     # word and an email address with no space character, while word extraction
     # correctly separates them by their glyph gaps. Span-based reconstruction
     # silently fused those tokens and broke editable-word coverage.
     for x0, y0, x1, y1, raw, *_ in page.get_text("words"):
-        text = clean_text(raw)
-        if not text.strip() or _is_faint_word((x0, y0, x1, y1), raw, faint):
+        if not raw.strip() or _is_faint_word((x0, y0, x1, y1), raw, faint):
             continue
-        words.append(
-            {
-                "text": text,
-                "x0": x0 * scale,
-                "y0": y0 * scale,
-                "x1": x1 * scale,
-                "y1": y1 * scale,
-                "confidence": 100.0,
-            }
+        raw_words.append(
+            {"raw": raw, "x0": x0, "y0": y0, "x1": x1, "y1": y1}
         )
+    mixed = any(
+        ARABIC_RE.search(word["raw"])
+        and (re.search(r"[A-Za-z]", word["raw"]) or re.search(r"\d", word["raw"]))
+        for word in raw_words
+    )
+    chars = _page_chars(page) if mixed else []
+    words: list[dict] = []
+    for raw_word in raw_words:
+        for part in _split_mixed_script_word(raw_word, raw_words, chars):
+            text = clean_text(part["raw"])
+            if not text.strip():
+                continue
+            words.append(
+                {
+                    "text": text,
+                    "x0": part["x0"] * scale,
+                    "y0": part["y0"] * scale,
+                    "x1": part["x1"] * scale,
+                    "y1": part["y1"] * scale,
+                    "confidence": 100.0,
+                }
+            )
     if not words:
         return []
 
@@ -716,8 +989,10 @@ def elements_from_text_page(
             if best:
                 buckets.setdefault(best, []).append(word)
         for (r, c), bucket in buckets.items():
-            bucket.sort(key=lambda w: -w["x0"])
-            grid[r][c] = _cell_order(" ".join(clean_text(w["text"]) for w in bucket))
+            ordered = _order_row(bucket)
+            grid[r][c] = _cell_order(
+                " ".join(clean_text(w["text"]) for w in ordered)
+            )
         elements.append(Table(rows=grid, bbox=bbox))
 
     elements.sort(key=lambda e: (e.bbox[1], e.bbox[0]))

@@ -327,6 +327,30 @@ def _merge_number_runs(segments):
             text += segments[i + 1][0] + segments[i + 2][0]
             right = max(right, segments[i + 2][1])
             i += 2
+        # A Latin phrase inside an Arabic-majority span must stay one run too.
+        # Otherwise RTL sorting reverses "MOCK DOCUMENT - FOR TESTING ONLY".
+        # Join only across spaces/hyphens between letters; digit groups have
+        # different bidi rules and are handled above.
+        while klass == "ltr" and text[-1:].isalpha():
+            j = i + 1
+            joiner = ""
+            while (
+                j < len(segments)
+                and segments[j][2] is None
+                and segments[j][0] in {" ", "-"}
+            ):
+                joiner += segments[j][0]
+                j += 1
+            if (
+                not joiner
+                or j >= len(segments)
+                or segments[j][2] != "ltr"
+                or not segments[j][0][:1].isalpha()
+            ):
+                break
+            text += joiner + segments[j][0]
+            right = max(right, segments[j][1])
+            i = j
         merged.append((text, right, klass))
         i += 1
     return merged
@@ -360,14 +384,26 @@ def _logical_mixed(chars, rtl: bool = True) -> str:
     # visual order so its words are not reversed.
     segments.sort(key=lambda item: -item[1] if rtl else item[1])
     parts: list[str] = []
-    previous_rtl = False
+    previous_class: str | None = None
     for text, _, klass in segments:
+        if not text:
+            continue
         # Two Arabic runs separated by a bidi-neutral mark in the PDF must not
-        # become one token (e.g. البند + ( + المطلوب).
-        if previous_rtl and klass == "rtl" and text and not text[0].isspace():
+        # become one token (e.g. البند + ( + المطلوب). The same applies at an
+        # Arabic/Latin boundary: the PDF often has a wide gap but no space
+        # character, which glued "له" and "MOCK" into one word.
+        if (
+            parts
+            and previous_class is not None
+            and klass is not None
+            and parts[-1][-1:].isalpha()
+            and text[:1].isalpha()
+            and (previous_class != klass or klass == "rtl")
+        ):
             parts.append(" ")
         parts.append(text)
-        previous_rtl = klass == "rtl"
+        if klass is not None:
+            previous_class = klass
     return "".join(parts)
 
 

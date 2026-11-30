@@ -160,7 +160,9 @@ per file, continues after a failure, and exits non-zero if any file failed.
    `étranger` are not reversed, and bidi-neutral marks do not glue two Arabic
    tokens together. Digit runs joined only by `/ . - : , %` are merged into one
    run before ordering, so `18642/2026`, `48,500.000` and `14/03/1991` keep their
-   original order; the coverage gate checks whole number groups for this.
+   original order; Latin words joined by spaces/hyphens also stay one LTR run,
+   so `MOCK DOCUMENT - FOR TESTING ONLY` is not reversed. The coverage gate
+   checks whole number groups at runtime and in the fixture tests.
    Run fonts keep `w:cs` because Word reads it for Arabic. Without it
    LibreOffice's PDF export has a cleaner text layer, but Arabic falls back to
    Arial/DejaVu and the line wrapping changes; the DOCX is the deliverable, so
@@ -195,11 +197,18 @@ slightly.
 3. **Reconstruct.** Words are clustered into lines by vertical centre, ordered
    right-to-left with embedded Latin runs kept left-to-right, then grouped into
    paragraphs by line gap and font size. Sentence-final punctuation ends a
-   block; `،` and `؛` do not, because Arabic uses them at line ends.
+   block; `،` and `؛` do not, because Arabic uses them at line ends. Mixed
+   Arabic/Latin words such as `صفحةMOCK` are split using character boxes so the
+   Latin part keeps its real position. Arabic presentation forms
+   (`U+FB50–FDFF`, `U+FE70–FEFF`) are expanded to normal letters, and Latin
+   punctuation in French sentences is left alone. Numbers next to Arabic stay
+   with the RTL label (`صفحة 1 من 4`), while curved stamp letters are gathered
+   into their own ordered lines instead of being scattered across the page.
 4. **Tables.** The vector grid is used when the PDF has one. For scans, ruled
    tables are rebuilt from long dark runs in the rendered image, so the cells
    still survive. OCR words are assigned to cells by geometry; empty or
-   Latin-dropped cells are re-read from a tight crop.
+   Latin-dropped cells are re-read from a tight crop. Cell rows use the same
+   RTL/LTR ordering as body lines, so `Dossier n°` does not become `n° Dossier`.
 5. **Write.** A DOCX with `w:bidi`, `w:rtl`, `w:szCs`, and `w:bidiVisual` so
    Word, LibreOffice, and Google Docs all open it right-to-left.
 
@@ -208,8 +217,9 @@ OCR. `--force-ocr` forces that path even when a text layer exists.
 
 ### Rendering check before delivery
 
-Automated checks cover editable-word coverage, whole number-group order (a
-reversed `18642/2026` still scores 100% as unordered words), schema-valid
+Automated checks cover editable-word coverage, whole number-group order at
+runtime and in fixtures (a reversed `18642/2026` still scores 100% as unordered
+words), Latin phrase order, absence of Arabic presentation forms, schema-valid
 WordprocessingML (the ECMA-376 schemas are vendored in `tests/schemas`, so the
 test runs by default), no VML in either mode, a LibreOffice round-trip in both
 modes, and `w:cs` on Arabic runs. The LibreOffice PDF text-layer duplication is
@@ -271,15 +281,21 @@ Done:
 - A fixture test converts all five Arabic PDFs in both modes, asserts the 98%
   gate passes, and compares whole number groups with their internal order intact
   so reversed dates/case numbers cannot hide behind a 100% unordered-word score.
-  Tokenization splits Arabic/Latin/digit runs, and faint-word removal requires
-  position plus a whole-word match.
+  It also checks the bilingual footer phrase and rejects Arabic presentation
+  forms. Runtime conversion performs the same number-group check on digital
+  pages and exits non-zero on a mismatch. Tokenization splits
+  Arabic/Latin/digit runs, and faint-word removal requires position plus a
+  whole-word match.
 - Layout output is asserted to contain DrawingML anchors and no VML anywhere;
   compatible output is asserted to contain no drawings, no VML and no floating
   boxes. Both outputs are checked against the vendored ECMA-376
   WordprocessingML schema (the Microsoft `wps` extension is stripped for that
   strict check).
 - Sentence-final punctuation and mixed Arabic/Latin runs are restored to
-  logical order; number groups joined by separators stay intact. Arabic runs
+  logical order; number groups joined by separators stay intact, and Latin
+  phrases inside Arabic spans keep their word order. Compatible mode expands
+  Arabic presentation forms, preserves Latin punctuation in French text, and
+  orders table-cell words with the same RTL/LTR logic as body lines. Arabic runs
   keep `w:cs` so Word uses Noto Naskh Arabic.
 - `tests/`, CI across Python 3.12–3.14, a Docker job that converts both modes
   and round-trips them to PDF, pinned `requirements.lock`, `.gitignore`, and a
