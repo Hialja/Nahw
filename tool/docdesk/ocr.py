@@ -33,6 +33,7 @@ from .pdftext import (
     normalise_token,
     split_tokens,
     strip_bidi,
+    tidy_line_spacing,
 )
 
 
@@ -436,7 +437,7 @@ def _cluster_lines(words: list[dict], dpi: int) -> list[Line]:
         # Clean each token on its own. Cleaning the joined line collapses the
         # space before punctuation (".docx", ".Word") and fuses two words into
         # one, which silently breaks editable-word coverage.
-        text = " ".join(clean_text(w["text"]) for w in ordered)
+        text = tidy_line_spacing(" ".join(clean_text(w["text"]) for w in ordered))
         box = union((w["x0"], w["y0"], w["x1"], w["y1"]) for w in row)
         size = statistics.median(w["y1"] - w["y0"] for w in row) * 72 / dpi * GLYPH_HEIGHT_TO_PT
         confs = [w.get("confidence", 100.0) for w in row]
@@ -991,7 +992,7 @@ def elements_from_text_page(
         for (r, c), bucket in buckets.items():
             ordered = _order_row(bucket)
             grid[r][c] = _cell_order(
-                " ".join(clean_text(w["text"]) for w in ordered)
+                tidy_line_spacing(" ".join(clean_text(w["text"]) for w in ordered))
             )
         elements.append(Table(rows=grid, bbox=bbox))
 

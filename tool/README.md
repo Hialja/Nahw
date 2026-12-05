@@ -263,6 +263,9 @@ outputs in:
 - The DOCX names **Noto Naskh Arabic** but does not embed it. Without that font
   the client machine substitutes another one and lines may wrap or overlap.
   The Docker image installs it; desktop clients must install it too.
+  ONLYOFFICE ignores `~/.fonts` — install Noto Naskh Arabic into the system
+  font folder (e.g. `/usr/share/fonts/truetype/noto` on Linux) so Arabic
+  renders instead of falling back to Liberation Sans or a bitmap font.
 - OCR words below 30% Tesseract confidence stay in the document but are
   highlighted yellow and listed in `report.json`. Review them, especially
   digits, before delivery.

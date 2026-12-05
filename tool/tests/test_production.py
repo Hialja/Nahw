@@ -432,6 +432,23 @@ class RtlTextTests(unittest.TestCase):
         self.assertTrue(values)
         self.assertTrue(all(value == DEFAULT_FONT for value in values if value))
 
+    def test_tidy_line_spacing_removes_space_before_arabic_punct(self):
+        from docdesk.pdftext import tidy_line_spacing
+
+        # Arabic-majority: no space before the comma.
+        self.assertEqual(
+            tidy_line_spacing("للقضاء ، المنتضبة ، والعدالة"),
+            "للقضاء، المنتضبة، والعدالة",
+        )
+        # A space after the comma is kept; only the leading one is removed.
+        self.assertEqual(tidy_line_spacing("كلمة ، كلمة"), "كلمة، كلمة")
+        # Latin-majority text keeps its spacing (e.g. "document . pdf").
+        self.assertEqual(
+            tidy_line_spacing("Item . Page . 1"), "Item . Page . 1"
+        )
+        # Non-Arabic punctuation is untouched.
+        self.assertEqual(tidy_line_spacing("text . more"), "text . more")
+
 
 class BadInputTests(unittest.TestCase):
     def test_truncated_pdf_is_rejected(self):

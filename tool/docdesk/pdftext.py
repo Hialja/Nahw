@@ -136,6 +136,22 @@ def tidy_spacing(text: str) -> str:
     return text.strip()
 
 
+def tidy_line_spacing(text: str) -> str:
+    """Remove a space before Arabic punctuation on an Arabic-majority line.
+
+    Words are cleaned individually and then joined with spaces, so a standalone
+    Arabic comma/semicolon token comes back with a leading space:
+    ``كلمة ، كلمة``. Arabic does not use a leading space before ``،``, ``؛``,
+    ``؟``, ``:`` or ``.``. Only applied when Arabic letters dominate so Latin
+    runs such as ``document . pdf`` keep their spacing.
+
+    Returns the line unchanged when Arabic does not dominate.
+    """
+    if arabic_ratio(text) < 0.5:
+        return text
+    return re.sub(r"\s+([،؛؟!.:])", r"\1", text)
+
+
 def normalize_presentation_forms(text: str) -> str:
     """Expand Arabic presentation forms without decomposing other scripts.
 
