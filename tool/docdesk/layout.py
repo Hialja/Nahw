@@ -25,6 +25,7 @@ import numpy as np
 
 from . import drawing, ocr
 from .clean import DEFAULT_FONT
+from .docxbuild import embed_fonts
 from .pdftext import (
     ARABIC_RE,
     LETTER_RE,
@@ -570,6 +571,7 @@ def build_layout(
             run.add_break(WD_BREAK.PAGE)
 
     doc.save(out_path)
+    embed_fonts(out_path, font)
     result = {
         "text_boxes": text_boxes,
         "shapes": shapes,

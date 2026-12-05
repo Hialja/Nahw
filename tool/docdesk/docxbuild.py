@@ -2,16 +2,31 @@
 
 from __future__ import annotations
 
+import shutil
+import zipfile
+from pathlib import Path
+
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
+from lxml import etree
 
 from .ocr import Element, Para, Table
 
 DEFAULT_FONT = "Noto Naskh Arabic"
+
+# Font files shipped with the Docker image / installed on the host.
+# Only styles that exist on the system are embedded.
+_FONT_FILES = {
+    "Regular": "/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf",
+    "Bold": "/usr/share/fonts/noto/NotoNaskhArabic-Bold.ttf",
+}
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 
 
 def _flag(parent, tag: str, val: str = "1"):
@@ -142,6 +157,139 @@ def _add_para_runs(par, el: Para, font: str, size: float, bold: bool):
         _rtl_run(par.add_run(text), font, size, bold=bold, highlight=key in low)
 
 
+def embed_fonts(docx_path: str, font_name: str = DEFAULT_FONT) -> None:
+    """Embed Noto Naskh Arabic font files into the DOCX package.
+
+    Word substitutes fonts it doesn't have, which changes family, size and
+    colour on client machines. Embedding the font keeps the document looking
+    the same everywhere Word opens it.
+
+    Adds the font files under ``word/fonts/``, declares them in
+    ``word/settings.xml`` via ``w:fontEmbed``, and registers the relationships
+    in ``word/_rels/document.xml.rels``.
+    """
+    # Only embed styles that actually exist on the system.
+    available = {
+        style: path
+        for style, path in _FONT_FILES.items()
+        if Path(path).is_file()
+    }
+    if not available:
+        return
+
+    tmp_path = docx_path + ".tmp"
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zin:
+            entries: dict[str, bytes] = {
+                item.filename: zin.read(item.filename)
+                for item in zin.infolist()
+            }
+
+        settings_xml = entries.get("word/settings.xml")
+        if settings_xml is None:
+            return
+
+        settings_root = etree.fromstring(settings_xml)
+
+        # Read or create [Content_Types].xml and add font overrides.
+        ct_xml = entries.get("[Content_Types].xml")
+        ct_root = None
+        if ct_xml:
+            ct_root = etree.fromstring(ct_xml)
+
+        # Find or create w:fontEmbed
+        font_embed = settings_root.find(f"{{{W_NS}}}fontEmbed")
+        if font_embed is None:
+            font_embed = etree.SubElement(settings_root, f"{{{W_NS}}}fontEmbed")
+
+        # Read or create document.xml.rels
+        rels_xml = entries.get("word/_rels/document.xml.rels")
+        if rels_xml:
+            rels_root = etree.fromstring(rels_xml)
+        else:
+            rels_root = etree.Element(f"{{{R_NS}}}Relationships")
+
+        # Determine next relationship id
+        next_id = 1
+        for rel in rels_root:
+            rid = rel.get(f"{{{R_NS}}}Id", "")
+            if rid.startswith("rId"):
+                try:
+                    next_id = max(next_id, int(rid[3:]) + 1)
+                except ValueError:
+                    pass
+
+        for style, font_path in available.items():
+            font_filename = Path(font_path).name
+            font_entry = f"word/fonts/{font_filename}"
+            entries[font_entry] = Path(font_path).read_bytes()
+
+            rel_id = f"rId{next_id}"
+            next_id += 1
+
+            rel = etree.SubElement(rels_root, f"{{{R_NS}}}Relationship")
+            rel.set(f"{{{R_NS}}}Id", rel_id)
+            rel.set(
+                "Type",
+                "http://schemas.openxmlformats.org/officeDocument/2006/"
+                "relationships/fonts",
+            )
+            rel.set("Target", f"fonts/{font_filename}")
+
+            embed_el = etree.SubElement(
+                font_embed, f"{{{W_NS}}}embed{style}"
+            )
+            embed_el.set(f"{{{R_NS}}}id", rel_id)
+
+            # Add content-type override for this font file.
+            if ct_root is not None:
+                nsmap = {"ct": "http://schemas.openxmlformats.org/package/2006/content-types"}
+                existing = ct_root.find(
+                    f"ct:Override[@PartName='/word/fonts/{font_filename}']",
+                    namespaces=nsmap,
+                )
+                if existing is None:
+                    override = etree.SubElement(
+                        ct_root,
+                        "{http://schemas.openxmlformats.org/package/2006/content-types}Override",
+                    )
+                    override.set(
+                        "PartName",
+                        f"/word/fonts/{font_filename}",
+                    )
+                    override.set("ContentType", "application/vnd.ms-opentype")
+
+        entries["word/settings.xml"] = etree.tostring(
+            settings_root,
+            xml_declaration=True,
+            encoding="UTF-8",
+            standalone=True,
+        )
+        entries["word/_rels/document.xml.rels"] = etree.tostring(
+            rels_root,
+            xml_declaration=True,
+            encoding="UTF-8",
+            standalone=True,
+        )
+        if ct_root is not None:
+            entries["[Content_Types].xml"] = etree.tostring(
+                ct_root,
+                xml_declaration=True,
+                encoding="UTF-8",
+                standalone=True,
+            )
+
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for filename, data in entries.items():
+                zout.writestr(filename, data)
+
+        shutil.move(tmp_path, docx_path)
+    except Exception:
+        # Font embedding is a best-effort improvement. A failure here must not
+        # break the conversion: the DOCX is still usable without embedded fonts.
+        Path(tmp_path).unlink(missing_ok=True)
+
+
 def build(
     elements: list[Element], out_path: str, font: str = DEFAULT_FONT
 ) -> dict:
@@ -165,6 +313,7 @@ def build(
             _spacer(doc)
 
     doc.save(out_path)
+    embed_fonts(out_path, font)
     return {
         "paragraphs": sum(1 for e in elements if isinstance(e, Para)),
         "tables": sum(1 for e in elements if isinstance(e, Table)),
