@@ -519,6 +519,7 @@ def build_layout(
     text_boxes = 0
     shapes = 0
     ocr_pages = 0
+    ocr_fallback = 0
     low_confidence: list[dict] = []
 
     for index, page in enumerate(source):
@@ -542,10 +543,20 @@ def build_layout(
             flag = False
         if flag:
             ocr_pages += 1
-            text_boxes += _ocr_lines(
-                para, page, font, dpi, lang, psm,
-                timeout=timeout, low_out=low_confidence,
-            )
+            try:
+                text_boxes += _ocr_lines(
+                    para, page, font, dpi, lang, psm,
+                    timeout=timeout, low_out=low_confidence,
+                )
+            except ocr.OcrFailure:
+                # OCR failed on this page. If the page has an embedded text
+                # layer (even fragmented), fall back to it. A truly blank page
+                # still raises so no empty DOCX is written.
+                if page.get_text("text").strip():
+                    ocr_fallback += 1
+                    text_boxes += _text_spans(para, page, font, traces)
+                else:
+                    raise
         else:
             text_boxes += _text_spans(para, page, font, traces)
 
@@ -564,6 +575,7 @@ def build_layout(
         "shapes": shapes,
         "pages": len(source),
         "pages_ocr": ocr_pages,
+        "pages_ocr_fallback": ocr_fallback,
         "low_confidence": low_confidence,
         "mode": "layout",
     }

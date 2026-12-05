@@ -264,6 +264,7 @@ def cmd_pdf2docx(args) -> dict:
             low_confidence = []
             ocr_pages = 0
             text_pages = 0
+            ocr_fallback = 0
             for page in doc:
                 flag, _reason = needs_ocr(page.get_text("text"))
                 if args.no_ocr:
@@ -272,16 +273,35 @@ def cmd_pdf2docx(args) -> dict:
                     flag = True
                 if flag:
                     ocr_pages += 1
-                    page_elements = ocr_page(
-                        page,
-                        dpi=args.dpi,
-                        lang=args.lang,
-                        psm=args.psm,
-                        timeout=args.timeout,
-                    )
+                    try:
+                        page_elements = ocr_page(
+                            page,
+                            dpi=args.dpi,
+                            lang=args.lang,
+                            psm=args.psm,
+                            timeout=args.timeout,
+                        )
+                    except OcrFailure as exc:
+                        # OCR failed on this page. If the page has an embedded
+                        # text layer (even a fragmented one), fall back to it so
+                        # the document is not lost entirely. A truly blank page
+                        # with no text layer still fails loudly.
+                        if page.get_text("text").strip():
+                            text_pages += 1
+                            ocr_fallback += 1
+                            page_elements = elements_from_text_page(
+                                page, dpi=args.dpi
+                            )
+                            low_confidence.extend(
+                                low_confidence_words(page_elements)
+                            )
+                            continue
+                        raise
                 else:
                     text_pages += 1
-                    page_elements = elements_from_text_page(page, dpi=args.dpi)
+                    page_elements = elements_from_text_page(
+                        page, dpi=args.dpi
+                    )
                 elements.extend(page_elements)
                 low_confidence.extend(low_confidence_words(page_elements))
 
@@ -292,6 +312,7 @@ def cmd_pdf2docx(args) -> dict:
                     "pages": doc.page_count,
                     "pages_ocr": ocr_pages,
                     "pages_text_layer": text_pages,
+                    "pages_ocr_fallback": ocr_fallback,
                 }
             )
             pages_ocr = ocr_pages
