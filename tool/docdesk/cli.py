@@ -18,6 +18,7 @@ import pymupdf
 from . import __version__
 from .clean import DEFAULT_FONT, clean_docx
 from .coverage import (
+    NUMBER_GROUP_RE,
     compare_number_groups,
     docx_number_groups,
     docx_words,
@@ -25,11 +26,14 @@ from .coverage import (
     source_number_groups,
     source_words,
     write_report,
+    _page_source_words,
 )
 from .docxbuild import build
 from .layout import build_layout
 from .ocr import (
     OcrFailure,
+    Para,
+    Table,
     _available_languages,
     elements_from_text_page,
     low_confidence_words,
@@ -149,6 +153,36 @@ def _numbers(elements=None, words=None) -> list[str]:
     return sorted(found)
 
 
+def _element_words(elements: list) -> list[str]:
+    """Every editable word in a list of Para/Table elements (one page's output)."""
+    words: list[str] = []
+    for el in elements:
+        if isinstance(el, Para):
+            for line in el.lines:
+                if line.text:
+                    words.append(line.text)
+        else:
+            for row in el.rows:
+                for cell in row:
+                    if cell:
+                        words.append(cell)
+    return words
+
+
+def _element_number_groups(elements: list) -> list[str]:
+    """Number groups in a list of Para/Table elements (one page's output)."""
+    groups: list[str] = []
+    for el in elements:
+        if isinstance(el, Para):
+            for line in el.lines:
+                groups.extend(NUMBER_GROUP_RE.findall(line.text))
+        else:
+            for row in el.rows:
+                for cell in row:
+                    groups.extend(NUMBER_GROUP_RE.findall(cell))
+    return groups
+
+
 def _report_and_check(
     args,
     out: str,
@@ -160,36 +194,47 @@ def _report_and_check(
     numbers: list[str],
     postprocess: list[dict] | None = None,
     numbers_ocr: list[dict] | None = None,
+    coverage: dict | None = None,
+    number_groups: dict | None = None,
 ) -> dict:
-    """Measure editable coverage, write report.json, and refuse silent loss."""
-    editable = docx_words(out)
-    if pages_ocr:
-        coverage = {
-            "status": "not_applicable",
-            "reason": "OCR pages have no source text layer to compare against",
-            "source_words": 0,
-            "editable_words": len(editable),
-        }
-        # Layout OCR has no element list to scan for numbers; read them back
-        # from the DOCX so the reviewer still gets the numeric checklist.
-        numbers = numbers or _numbers(words=editable)
-        number_groups = {
-            "status": "not_applicable",
-            "reason": "OCR pages have no source number groups",
-        }
-    else:
-        coverage = measure(source_words(doc), editable)
-        coverage["status"] = (
-            "pass" if coverage["coverage"] >= args.min_coverage else "fail"
-        )
-        number_groups = compare_number_groups(
-            source_number_groups(doc), docx_number_groups(out)
-        )
+    """Write report.json, apply post-processing checks, refuse silent loss.
 
+    `coverage` and `number_groups` are pre-computed by the caller. In
+    compatible mode they are computed per digital page (bug BV-05: an OCR page
+    must not switch off the checks for the digital pages). In layout mode, or
+    when omitted here, the legacy document-level computation is used.
+    """
     numbers_ocr = numbers_ocr or []
     # A scan is a draft: the reviewer must check every number and every word OCR
     # was unsure about. Digital PDFs have neither list, so this stays False.
     review_required = bool(pages_ocr) and bool(numbers_ocr or low_confidence)
+
+    if coverage is None:
+        editable = docx_words(out)
+        if pages_ocr:
+            coverage = {
+                "status": "not_applicable",
+                "reason": "OCR pages have no source text layer to compare against",
+                "source_words": 0,
+                "editable_words": len(editable),
+            }
+            numbers = numbers or _numbers(words=editable)
+        else:
+            coverage = measure(source_words(doc), editable)
+            coverage["status"] = (
+                "pass" if coverage["coverage"] >= args.min_coverage else "fail"
+            )
+
+    if number_groups is None:
+        if pages_ocr:
+            number_groups = {
+                "status": "not_applicable",
+                "reason": "OCR pages have no source number groups",
+            }
+        else:
+            number_groups = compare_number_groups(
+                source_number_groups(doc), docx_number_groups(out)
+            )
 
     report_path = args.report or str(Path(out).with_name(Path(out).stem + ".report.json"))
     write_report(
@@ -270,6 +315,11 @@ def cmd_pdf2docx(args) -> dict:
     _require_ocr_if_needed(doc, args)
 
     all_elements = []
+    # coverage/number_groups are computed per-mode below; default to None so
+    # _report_and_check falls back to the legacy document-level computation
+    # (layout mode keeps its existing behaviour).
+    coverage = None
+    number_groups = None
     try:
         if mode == "layout":
             summary = build_layout(
@@ -294,7 +344,13 @@ def cmd_pdf2docx(args) -> dict:
             ocr_pages = 0
             text_pages = 0
             ocr_fallback = 0
+            # Per-page check data for bug BV-05: an OCR page must not switch
+            # off the coverage/number checks for the digital pages. Each page
+            # is recorded individually (digital pages checked, OCR/fallback
+            # pages reported as not_applicable).
+            page_checks: list[dict] = []
             for page in doc:
+                pageno = page.number + 1
                 flag, _reason = needs_ocr(page.get_text("text"))
                 if args.no_ocr:
                     flag = False
@@ -322,21 +378,144 @@ def cmd_pdf2docx(args) -> dict:
                                 page, dpi=args.dpi
                             )
                             low, nums = low_confidence_words(
-                                page_elements, page=page.number + 1
+                                page_elements, page=pageno
                             )
                             low_confidence.extend(low)
                             numbers_ocr.extend(nums)
+                            # BV-01: the fallback page is dropped from the output
+                            # (continue below). Record it as not_applicable
+                            # until BV-01 re-includes it; never let it fail a
+                            # coverage check it cannot pass.
+                            page_checks.append(
+                                {
+                                    "page": pageno,
+                                    "kind": "fallback",
+                                    "status": "not_applicable",
+                                    "reason": "OCR fallback page dropped from output (BV-01)",
+                                }
+                            )
                             continue
                         raise
+                    # OCR page: no source text layer to compare against.
+                    page_checks.append(
+                        {
+                            "page": pageno,
+                            "kind": "ocr",
+                            "status": "not_applicable",
+                            "reason": "OCR page: no source text layer",
+                        }
+                    )
+                    elements.extend(page_elements)
+                    low, nums = low_confidence_words(page_elements, page=pageno)
+                    low_confidence.extend(low)
+                    numbers_ocr.extend(nums)
                 else:
                     text_pages += 1
                     page_elements = elements_from_text_page(
                         page, dpi=args.dpi
                     )
-                elements.extend(page_elements)
-                low, nums = low_confidence_words(page_elements, page=page.number + 1)
-                low_confidence.extend(low)
-                numbers_ocr.extend(nums)
+                    source = _page_source_words(page)
+                    page_checks.append(
+                        {
+                            "page": pageno,
+                            "kind": "digital",
+                            "source_words": source,
+                            "element_words": _element_words(page_elements),
+                            "source_number_groups": NUMBER_GROUP_RE.findall(
+                                page.get_text("text")
+                            ),
+                            "element_number_groups": _element_number_groups(
+                                page_elements
+                            ),
+                        }
+                    )
+                    elements.extend(page_elements)
+                    low, nums = low_confidence_words(page_elements, page=pageno)
+                    low_confidence.extend(low)
+                    numbers_ocr.extend(nums)
+
+            # Per-page coverage/number checks for digital pages only. OCR and
+            # fallback pages are reported as not_applicable individually and
+            # never disable the checks for the digital pages (bug BV-05).
+            digital = [c for c in page_checks if c["kind"] == "digital"]
+            page_results: list[dict] = []
+            all_pass = True
+            total_source = 0
+            total_matched = 0
+            total_missing = 0
+            missing_words: list[str] = []
+            for c in digital:
+                cov = measure(c["source_words"], c["element_words"])
+                status = "pass" if cov["coverage"] >= args.min_coverage else "fail"
+                if status == "fail":
+                    all_pass = False
+                total_source += cov["source_words"]
+                total_matched += cov["matched_words"]
+                total_missing += cov["missing_count"]
+                missing_words.extend(cov["missing_words"])
+                page_results.append(
+                    {
+                        "page": c["page"],
+                        "kind": "digital",
+                        "coverage": cov["coverage"],
+                        "status": status,
+                        "source_words": cov["source_words"],
+                        "editable_words": cov["editable_words"],
+                        "missing_count": cov["missing_count"],
+                        "missing_words": cov["missing_words"],
+                    }
+                )
+            non_digital = [
+                {
+                    "page": c["page"],
+                    "kind": c["kind"],
+                    "status": c.get("status", "not_applicable"),
+                    "reason": c.get("reason"),
+                }
+                for c in page_checks
+                if c["kind"] != "digital"
+            ]
+            page_results.extend(non_digital)
+            page_results.sort(key=lambda item: item["page"])
+
+            if digital:
+                overall_pct = (
+                    round(100.0 * total_matched / total_source, 2)
+                    if total_source
+                    else 100.0
+                )
+                coverage = {
+                    "status": "pass" if all_pass else "fail",
+                    "pages": page_results,
+                    "source_words": total_source,
+                    "editable_words": sum(
+                        r.get("editable_words", 0)
+                        for r in page_results
+                        if r.get("kind") == "digital"
+                    ),
+                    "coverage": overall_pct,
+                    "missing_count": total_missing,
+                    "missing_words": missing_words,
+                }
+                src_numbers = [
+                    g for c in digital for g in c["source_number_groups"]
+                ]
+                editable_numbers = [
+                    g for c in digital for g in c["element_number_groups"]
+                ]
+                number_groups = compare_number_groups(src_numbers, editable_numbers)
+            else:
+                coverage = {
+                    "status": "not_applicable",
+                    "reason": "no digital pages with a text layer to compare against",
+                    "pages": page_results,
+                    "source_words": 0,
+                    "editable_words": 0,
+                }
+                number_groups = {
+                    "status": "not_applicable",
+                    "reason": "no digital pages with number groups to compare against",
+                }
 
             all_elements = elements
             summary = build(elements, out, font=args.font)
@@ -364,6 +543,8 @@ def cmd_pdf2docx(args) -> dict:
                     elements=all_elements or None,
                     words=source_words(doc) if not pages_ocr else None,
                 ),
+                coverage=coverage,
+                number_groups=number_groups,
                 postprocess=summary.get("postprocess", []),
             )
         )

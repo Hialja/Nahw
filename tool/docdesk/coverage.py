@@ -54,6 +54,36 @@ def _faint_word(bbox, word: str, traces) -> bool:
     return False
 
 
+def _page_source_words(page: pymupdf.Page, skip_faint: bool = True) -> list[str]:
+    """Words in one page's text layer, excluding faint watermark text.
+
+    Used by :func:`source_words` and by per-page coverage checks (bug BV-05),
+    which need to compare a digital page's source words against that same
+    page's editable output even when other pages in the document required OCR.
+    """
+    words: list[str] = []
+    traces = _traces(page) if skip_faint else []
+    for block in page.get_text("rawdict")["blocks"]:
+        if block["type"] != 0:
+            continue
+        for line in block["lines"]:
+            for span in line["spans"]:
+                bbox = span["bbox"]
+                raw_text = "".join(c["c"] for c in span["chars"])
+                if not raw_text.strip():
+                    continue
+                if skip_faint and (
+                    _faint_word(bbox, raw_text, traces)
+                    or _trace_opacity(bbox, traces) < FAINT_OPACITY
+                ):
+                    continue
+                text = rejoin_fragmented_text(
+                    unicodedata.normalize("NFKC", strip_bidi(raw_text))
+                )
+                words.extend(split_tokens([text]))
+    return words
+
+
 def source_words(doc: pymupdf.Document, skip_faint: bool = True) -> list[str]:
     """Words in the PDF text layer, excluding faint watermark text.
 
@@ -63,25 +93,7 @@ def source_words(doc: pymupdf.Document, skip_faint: bool = True) -> list[str]:
     """
     words: list[str] = []
     for page in doc:
-        traces = _traces(page) if skip_faint else []
-        for block in page.get_text("rawdict")["blocks"]:
-            if block["type"] != 0:
-                continue
-            for line in block["lines"]:
-                for span in line["spans"]:
-                    bbox = span["bbox"]
-                    raw_text = "".join(c["c"] for c in span["chars"])
-                    if not raw_text.strip():
-                        continue
-                    if skip_faint and (
-                        _faint_word(bbox, raw_text, traces)
-                        or _trace_opacity(bbox, traces) < FAINT_OPACITY
-                    ):
-                        continue
-                    text = rejoin_fragmented_text(
-                        unicodedata.normalize("NFKC", strip_bidi(raw_text))
-                    )
-                    words.extend(split_tokens([text]))
+        words.extend(_page_source_words(page, skip_faint))
     return words
 
 

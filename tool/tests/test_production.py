@@ -847,6 +847,101 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(failed["missing_numbers"], ["2026"])
 
 
+class Bv05PageLevelChecksTests(unittest.TestCase):
+    """Bug BV-05: an OCR page must not switch off the coverage/number checks
+    for the digital pages in a mixed document."""
+
+    @staticmethod
+    def _make_mixed_pdf(path: Path) -> None:
+        """Page 1-2: digital Arabic (>40 chars so they use the text layer).
+        Page 3: scanned (image-only, needs OCR)."""
+        doc = pymupdf.open()
+        for i in range(2):
+            page = doc.new_page(width=595, height=842)
+            page.insert_text(
+                (60, 100 + i * 300),
+                "المحكمة الابتدائية في القضية رقم 4815 والقرار النهائي الصادر عنها",
+                fontsize=14,
+                fontname="helv",
+            )
+        # Scanned page: render text to an image and insert it (no text layer).
+        scan_src = pymupdf.open()
+        spage = scan_src.new_page()
+        spage.insert_text((60, 100), "قضية رقم 9991", fontsize=14, fontname="helv")
+        pix = spage.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY, alpha=False)
+        scan_src.close()
+        page = doc.new_page(width=595, height=842)
+        page.insert_image(page.rect, stream=pix.tobytes("png"))
+        doc.save(str(path))
+        doc.close()
+
+    def _run_compatible(self, pdf: Path, out: Path) -> int:
+        args = build_parser().parse_args(
+            ["pdf2docx", str(pdf), "-o", str(out), "--mode", "compatible"]
+        )
+        return _run(args)
+
+    def test_mixed_document_checks_digital_pages_even_with_ocr_page(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "mixed.pdf"
+            out = Path(tmp) / "out.docx"
+            self._make_mixed_pdf(pdf)
+            code = self._run_compatible(pdf, out)
+            self.assertEqual(code, 0, "mixed document should convert successfully")
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            # A scanned page is present, so a review is required.
+            self.assertTrue(report["review_required"])
+            # Coverage is computed over the digital pages only; they all pass.
+            self.assertEqual(report["coverage"]["status"], "pass")
+            pages = report["coverage"]["pages"]
+            kinds = {p["page"]: p["kind"] for p in pages}
+            self.assertEqual(kinds.get(1), "digital")
+            self.assertEqual(kinds.get(2), "digital")
+            self.assertEqual(kinds.get(3), "ocr")
+            # The OCR page is not_applicable individually; it did not disable
+            # the digital pages' checks.
+            ocr_page = next(p for p in pages if p["page"] == 3)
+            self.assertEqual(ocr_page["status"], "not_applicable")
+            for p in pages:
+                if p["kind"] == "digital":
+                    self.assertEqual(p["status"], "pass")
+
+    def test_dropped_digital_page_fails_exit_4(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract not installed")
+        from docdesk import cli
+
+        original = cli.elements_from_text_page
+
+        def mock_elements(page, dpi=300, faint=None):
+            # Simulate page 1's digital words being lost (BV-05 must catch it).
+            if page.number == 0:
+                return []
+            return original(page, dpi=dpi, faint=faint)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "mixed.pdf"
+            out = Path(tmp) / "out.docx"
+            self._make_mixed_pdf(pdf)
+            with patch(
+                "docdesk.cli.elements_from_text_page", side_effect=mock_elements
+            ):
+                code = self._run_compatible(pdf, out)
+            self.assertEqual(code, 4, "losing a digital page's words must fail exit 4")
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            self.assertEqual(report["coverage"]["status"], "fail")
+            pages = report["coverage"]["pages"]
+            page1 = next(p for p in pages if p["page"] == 1)
+            self.assertEqual(page1["kind"], "digital")
+            self.assertEqual(page1["status"], "fail")
+            # The OCR page is still reported, not_applicable, not the cause.
+            ocr_page = next(p for p in pages if p["page"] == 3)
+            self.assertEqual(ocr_page["kind"], "ocr")
+            self.assertEqual(ocr_page["status"], "not_applicable")
+
+
 if __name__ == "__main__":
     unittest.main()
 
