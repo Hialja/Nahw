@@ -1243,6 +1243,124 @@ class LayoutBv05Tests(unittest.TestCase):
                 self.assertEqual(p["status"], "pass")
 
 
+class LangTests(unittest.TestCase):
+    """Unit tests for :mod:`docdesk.lang` language detection.
+
+    Language detection is zero-dependency and offline. These tests assert the
+    classification heuristics behave as documented; they do not exercise OCR.
+    """
+
+    def test_dominant_script_arabic_only(self):
+        from docdesk.lang import dominant_script
+        self.assertEqual(dominant_script("المحكمة الابتدائية"), "rtl")
+        self.assertEqual(dominant_script("قضية رقم 4815"), "rtl")
+
+    def test_dominant_script_latin_only(self):
+        from docdesk.lang import dominant_script
+        self.assertEqual(dominant_script("The court hereby orders"), "ltr")
+        self.assertEqual(dominant_script("Le tribunal de première instance"), "ltr")
+
+    def test_dominant_script_mixed(self):
+        from docdesk.lang import dominant_script
+        # Roughly balanced Arabic/Latin -> mixed (neither reaches 60%).
+        self.assertEqual(dominant_script("المحكمة The court affair القانون"), "mixed")
+
+    def test_dominant_script_empty(self):
+        from docdesk.lang import dominant_script
+        self.assertEqual(dominant_script("12345 !@#"), "none")
+        self.assertEqual(dominant_script(""), "none")
+
+    def test_french_likelihood_detects_stopwords_and_accents(self):
+        from docdesk.lang import french_likelihood
+        self.assertGreater(
+            french_likelihood("Le tribunal de première instance a rendu son arrêt"),
+            french_likelihood("The court hereby orders the defendant to appear"),
+        )
+        self.assertEqual(french_likelihood("12345"), 0.0)
+        self.assertEqual(french_likelihood(""), 0.0)
+
+    def test_page_language_arabic_only(self):
+        from docdesk.lang import page_language
+        self.assertEqual(
+            page_language("المحكمة الابتدائية في القضية رقم 4815"), "ara"
+        )
+
+    def test_page_language_french_only(self):
+        from docdesk.lang import page_language
+        self.assertEqual(
+            page_language("Le tribunal de première instance de Sousse"), "fra"
+        )
+
+    def test_page_language_english_only(self):
+        from docdesk.lang import page_language
+        self.assertEqual(
+            page_language("The court hereby orders the defendant to pay"), "eng"
+        )
+
+    def test_page_language_arabic_french_mixed(self):
+        from docdesk.lang import page_language
+        result = page_language(
+            "المحكمة الابتدائية Le tribunal de première instance"
+        )
+        self.assertIn(result, ("ara+fra", "ara+eng"))
+
+    def test_page_language_arabic_english_mixed(self):
+        from docdesk.lang import page_language
+        result = page_language(
+            "المحكمة الابتدائية The court hereby orders"
+        )
+        self.assertIn(result, ("ara+fra", "ara+eng", "mixed"))
+
+    def test_primary_model_for_fallbacks(self):
+        from docdesk.lang import primary_model_for
+        # ara always available.
+        self.assertEqual(primary_model_for("ara"), "ara")
+        # Latin prefers fra if available, else eng, else ara.
+        self.assertEqual(primary_model_for("fra", fra_available=True), "fra")
+        self.assertEqual(primary_model_for("fra", eng_available=True), "eng")
+        self.assertEqual(primary_model_for("fra"), "ara")
+        self.assertEqual(primary_model_for("eng", eng_available=True), "eng")
+        self.assertEqual(primary_model_for("eng"), "ara")
+        # Mixed: ara+fra if fra available, else ara+eng if eng available, else ara.
+        self.assertEqual(
+            primary_model_for("ara+fra", fra_available=True), "ara+fra"
+        )
+        self.assertEqual(
+            primary_model_for("ara+fra", eng_available=True), "ara+eng"
+        )
+        self.assertEqual(primary_model_for("ara+fra"), "ara")
+        self.assertEqual(
+            primary_model_for("ara+eng", eng_available=True), "ara+eng"
+        )
+        self.assertEqual(primary_model_for("ara+eng"), "ara")
+        # Unknown/mixed -> ara.
+        self.assertEqual(primary_model_for("mixed"), "ara")
+
+    def test_hint_for_page_prefers_secondary_latin(self):
+        from docdesk.lang import hint_for_page
+        hint = hint_for_page("Le tribunal de première instance", eng_available=True)
+        self.assertEqual(hint.family, "fra")
+        self.assertTrue(hint.prefer_secondary_latin)
+        hint = hint_for_page("المحكمة الابتدائية", eng_available=True)
+        self.assertEqual(hint.family, "ara")
+        self.assertFalse(hint.prefer_secondary_latin)
+
+    def test_line_language_matches_page_language(self):
+        from docdesk.lang import line_language
+        words = [
+            {"text": "Le"}, {"text": "tribunal"}, {"text": "de"}, {"text": "première"},
+        ]
+        self.assertEqual(line_language(words), "fra")
+
+    def test_script_ratio_zero_dependency(self):
+        # Confirm lang imports only from pdftext (no new heavy deps).
+        import docdesk.lang as lang
+        import inspect
+        src = inspect.getsource(lang)
+        self.assertNotIn("langdetect", src)
+        self.assertNotIn("cld3", src)
+
+
 if __name__ == "__main__":
     unittest.main()
 
