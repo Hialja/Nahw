@@ -942,6 +942,79 @@ class Bv05PageLevelChecksTests(unittest.TestCase):
             self.assertEqual(ocr_page["status"], "not_applicable")
 
 
+class Bv01FallbackTests(unittest.TestCase):
+    """Bug BV-01: an OCR-fallback page must not be dropped from the output."""
+
+    @staticmethod
+    def _make_pdf(path: Path, pages_text: list[str]) -> None:
+        doc = pymupdf.open()
+        for txt in pages_text:
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((60, 100), txt, fontsize=13, fontname="helv")
+        doc.save(str(path))
+        doc.close()
+
+    def _force_ocr_failure(self):
+        from unittest.mock import patch
+        from docdesk import cli
+        from docdesk.ocr import OcrFailure
+
+        def mock_ocr(page, **kwargs):
+            raise OcrFailure("forced ocr failure")
+
+        return patch("docdesk.cli.ocr_page", side_effect=mock_ocr)
+
+    def test_fallback_page_is_included_and_coverage_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "mixed.pdf"
+            out = Path(tmp) / "out.docx"
+            # Page 1 is long (digital path). Page 2 is short, so it goes to OCR;
+            # OCR is forced to fail, so page 2 falls back to its text layer.
+            self._make_pdf(
+                pdf,
+                ["The court hereby orders the defendant to pay the sum", "Contract"],
+            )
+            with self._force_ocr_failure():
+                code = _run(
+                    build_parser().parse_args(
+                        ["pdf2docx", str(pdf), "-o", str(out), "--mode", "compatible"]
+                    )
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(out.exists())
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            self.assertEqual(report["coverage"]["status"], "pass")
+            kinds = {p["page"]: p["kind"] for p in report["coverage"]["pages"]}
+            self.assertEqual(kinds.get(1), "digital")
+            self.assertEqual(kinds.get(2), "digital")  # fallback uses text layer
+            for p in report["coverage"]["pages"]:
+                self.assertEqual(p["status"], "pass")
+            with zipfile.ZipFile(out) as zf:
+                xml = zf.read("word/document.xml").decode("utf-8", "replace")
+            self.assertIn("court hereby orders", xml)
+            self.assertIn("Contract", xml)  # fallback page not dropped
+
+    def test_fallback_only_document_produces_non_empty_docx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "fb.pdf"
+            out = Path(tmp) / "out.docx"
+            self._make_pdf(pdf, ["Contract"])
+            with self._force_ocr_failure():
+                code = _run(
+                    build_parser().parse_args(
+                        ["pdf2docx", str(pdf), "-o", str(out), "--mode", "compatible"]
+                    )
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(out.exists())
+            self.assertGreater(out.stat().st_size, 0)
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            self.assertEqual(report["coverage"]["status"], "pass")
+            with zipfile.ZipFile(out) as zf:
+                xml = zf.read("word/document.xml").decode("utf-8", "replace")
+            self.assertIn("Contract", xml)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -358,6 +358,9 @@ def cmd_pdf2docx(args) -> dict:
                     flag = True
                 if flag:
                     ocr_pages += 1
+                    page_elements = None
+                    page_kind = None
+                    page_reason = None
                     try:
                         page_elements = ocr_page(
                             page,
@@ -366,6 +369,8 @@ def cmd_pdf2docx(args) -> dict:
                             psm=args.psm,
                             timeout=args.timeout,
                         )
+                        page_kind = "ocr"
+                        page_reason = "OCR page: no source text layer"
                     except OcrFailure as exc:
                         # OCR failed on this page. If the page has an embedded
                         # text layer (even a fragmented one), fall back to it so
@@ -377,43 +382,28 @@ def cmd_pdf2docx(args) -> dict:
                             page_elements = elements_from_text_page(
                                 page, dpi=args.dpi
                             )
-                            low, nums = low_confidence_words(
-                                page_elements, page=pageno
-                            )
-                            low_confidence.extend(low)
-                            numbers_ocr.extend(nums)
-                            # BV-01: the fallback page is dropped from the output
-                            # (continue below). Record it as not_applicable
-                            # until BV-01 re-includes it; never let it fail a
-                            # coverage check it cannot pass.
-                            page_checks.append(
-                                {
-                                    "page": pageno,
-                                    "kind": "fallback",
-                                    "status": "not_applicable",
-                                    "reason": "OCR fallback page dropped from output (BV-01)",
-                                }
-                            )
-                            continue
-                        raise
-                    # OCR page: no source text layer to compare against.
-                    page_checks.append(
-                        {
-                            "page": pageno,
-                            "kind": "ocr",
-                            "status": "not_applicable",
-                            "reason": "OCR page: no source text layer",
-                        }
-                    )
-                    elements.extend(page_elements)
-                    low, nums = low_confidence_words(page_elements, page=pageno)
-                    low_confidence.extend(low)
-                    numbers_ocr.extend(nums)
+                            page_kind = "digital"
+                            page_reason = "OCR fallback to text layer"
+                        else:
+                            raise
                 else:
                     text_pages += 1
-                    page_elements = elements_from_text_page(
-                        page, dpi=args.dpi
-                    )
+                    page_elements = elements_from_text_page(page, dpi=args.dpi)
+                    page_kind = "digital"
+                    page_reason = "text layer"
+
+                # Every page that produced elements is now included in the
+                # output (bug BV-01: the OCR-fallback page is no longer
+                # dropped by a stray `continue`). Fallback and digital pages
+                # use the text layer, so they are coverage-checked like any
+                # digital page; OCR pages are reported as not_applicable
+                # individually and never disable the digital pages' checks
+                # (bug BV-05).
+                elements.extend(page_elements)
+                low, nums = low_confidence_words(page_elements, page=pageno)
+                low_confidence.extend(low)
+                numbers_ocr.extend(nums)
+                if page_kind == "digital":
                     source = _page_source_words(page)
                     page_checks.append(
                         {
@@ -429,14 +419,20 @@ def cmd_pdf2docx(args) -> dict:
                             ),
                         }
                     )
-                    elements.extend(page_elements)
-                    low, nums = low_confidence_words(page_elements, page=pageno)
-                    low_confidence.extend(low)
-                    numbers_ocr.extend(nums)
+                else:
+                    page_checks.append(
+                        {
+                            "page": pageno,
+                            "kind": page_kind,
+                            "status": "not_applicable",
+                            "reason": page_reason,
+                        }
+                    )
 
-            # Per-page coverage/number checks for digital pages only. OCR and
-            # fallback pages are reported as not_applicable individually and
-            # never disable the checks for the digital pages (bug BV-05).
+            # Per-page coverage/number checks for digital pages. Digital pages
+            # include OCR-fallback pages (they use the text layer, bug BV-01).
+            # OCR pages are reported as not_applicable individually and never
+            # disable the checks for the digital pages (bug BV-05).
             digital = [c for c in page_checks if c["kind"] == "digital"]
             page_results: list[dict] = []
             all_pass = True
