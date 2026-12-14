@@ -173,24 +173,27 @@ def _add_para_runs(par, el: Para, font: str, size: float, bold: bool):
 
 
 def embed_fonts(docx_path: str, font_name: str = DEFAULT_FONT) -> None:
-    """Embed Noto Naskh Arabic font files into the DOCX package.
+    """Font embedding is disabled.
 
-    Word substitutes fonts it doesn't have, which changes family, size and
-    colour on client machines. Embedding the font keeps the document looking
-    the same everywhere Word opens it.
+    The previous implementation declared fonts in ``word/settings.xml`` via
+    ``w:fontEmbed`` (fonts belong in ``word/fontTable.xml``) and wrote
+    relationship IDs as namespaced ``{ns}Id`` attributes while restarting the
+    ID counter at ``rId1``. The result was a DOCX that LibreOffice (and
+    potentially Word) refuses to open ("source file could not be loaded")
+    whenever Noto fonts happened to be installed on the build machine
+    (bug BV-02).
 
-    Adds the font files under ``word/fonts/``, declares them in
-    ``word/settings.xml`` via ``w:fontEmbed``, and registers the relationships
-    in ``word/_rels/document.xml.rels``.
+    Embedding is therefore disabled until it can be re-implemented correctly
+    per ECMA-376 (``word/fonts/``, ``word/fontTable.xml``, unique non-colliding
+    relationship IDs, correct content types). A correct re-implementation is
+    tracked as T-FONT-02 and must not silently turn a font omission into an
+    unopenable file.
     """
-    # Only embed styles that actually exist on the system.
-    available = {
-        style: path
-        for style, path in _FONT_FILES.items()
-        if Path(path).is_file()
-    }
-    if not available:
-        return
+    # Font embedding disabled: see BV-02 / T-FONT-02. Return without modifying
+    # the package so output always opens. Do not merely correct the font path:
+    # that would turn silent font omission into unopenable files (BV-03 depends
+    # on BV-02 being resolved first).
+    return
 
     tmp_path = docx_path + ".tmp"
     try:
