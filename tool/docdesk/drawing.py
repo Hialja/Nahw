@@ -15,6 +15,8 @@ from docx.oxml.ns import qn
 from docx.shared import Pt
 from lxml import etree
 
+from .pdftext import split_mixed_script
+
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
@@ -101,33 +103,34 @@ def _text_paragraph(text: str, size: float, bold: bool, italic: bool,
     # RTL box, and it is also correct for LTR spans.
     etree.SubElement(ppr, f"{{{W}}}jc").set(qn("w:val"), "left")
 
-    run = etree.SubElement(para, f"{{{W}}}r")
-    rpr = etree.SubElement(run, f"{{{W}}}rPr")
-    rfonts = etree.SubElement(rpr, f"{{{W}}}rFonts")
-    # Word uses w:cs for complex-script runs. Omitting it cleaned up one
-    # renderer's PDF text layer, but Arabic then fell back to Arial/DejaVu and
-    # wrapped differently. The DOCX is the deliverable, so keep w:cs.
-    for attr in ("ascii", "hAnsi", "cs", "eastAsia"):
-        rfonts.set(qn(f"w:{attr}"), font)
-    if bold:
-        etree.SubElement(rpr, f"{{{W}}}b")
-        etree.SubElement(rpr, f"{{{W}}}bCs")
-    if italic:
-        etree.SubElement(rpr, f"{{{W}}}i")
-        etree.SubElement(rpr, f"{{{W}}}iCs")
-    etree.SubElement(rpr, f"{{{W}}}color").set(qn("w:val"), "%06x" % (color & 0xFFFFFF))
-    half_points = str(int(round(size * 2)))
-    etree.SubElement(rpr, f"{{{W}}}sz").set(qn("w:val"), half_points)
-    etree.SubElement(rpr, f"{{{W}}}szCs").set(qn("w:val"), half_points)
-    if highlight:
-        etree.SubElement(rpr, f"{{{W}}}highlight").set(qn("w:val"), "yellow")
-    if rtl:
-        etree.SubElement(rpr, f"{{{W}}}rtl").set(qn("w:val"), "1")
+    # Split mixed Arabic/Latin text into separate runs so Word doesn't
+    # reorder or strand Latin tokens adjacent to Arabic.
+    segments = split_mixed_script(text) if rtl else [(text, rtl)]
+    for seg_text, seg_is_rtl in segments:
+        run = etree.SubElement(para, f"{{{W}}}r")
+        rpr = etree.SubElement(run, f"{{{W}}}rPr")
+        rfonts = etree.SubElement(rpr, f"{{{W}}}rFonts")
+        for attr in ("ascii", "hAnsi", "cs", "eastAsia"):
+            rfonts.set(qn(f"w:{attr}"), font)
+        if bold:
+            etree.SubElement(rpr, f"{{{W}}}b")
+            etree.SubElement(rpr, f"{{{W}}}bCs")
+        if italic:
+            etree.SubElement(rpr, f"{{{W}}}i")
+            etree.SubElement(rpr, f"{{{W}}}iCs")
+        etree.SubElement(rpr, f"{{{W}}}color").set(qn("w:val"), "%06x" % (color & 0xFFFFFF))
+        half_points = str(int(round(size * 2)))
+        etree.SubElement(rpr, f"{{{W}}}sz").set(qn("w:val"), half_points)
+        etree.SubElement(rpr, f"{{{W}}}szCs").set(qn("w:val"), half_points)
+        if highlight:
+            etree.SubElement(rpr, f"{{{W}}}highlight").set(qn("w:val"), "yellow")
+        if seg_is_rtl:
+            etree.SubElement(rpr, f"{{{W}}}rtl").set(qn("w:val"), "1")
 
-    node = etree.SubElement(run, f"{{{W}}}t")
-    if text != text.strip():
-        node.set(f"{{{XML}}}space", "preserve")
-    node.text = text
+        node = etree.SubElement(run, f"{{{W}}}t")
+        if seg_text != seg_text.strip():
+            node.set(f"{{{XML}}}space", "preserve")
+        node.text = seg_text
     return para
 
 

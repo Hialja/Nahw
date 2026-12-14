@@ -158,6 +158,8 @@ def _report_and_check(
     pages_ocr: int,
     low_confidence: list[dict],
     numbers: list[str],
+    postprocess: list[dict] | None = None,
+    numbers_ocr: list[dict] | None = None,
 ) -> dict:
     """Measure editable coverage, write report.json, and refuse silent loss."""
     editable = docx_words(out)
@@ -184,6 +186,11 @@ def _report_and_check(
             source_number_groups(doc), docx_number_groups(out)
         )
 
+    numbers_ocr = numbers_ocr or []
+    # A scan is a draft: the reviewer must check every number and every word OCR
+    # was unsure about. Digital PDFs have neither list, so this stays False.
+    review_required = bool(pages_ocr) and bool(numbers_ocr or low_confidence)
+
     report_path = args.report or str(Path(out).with_name(Path(out).stem + ".report.json"))
     write_report(
         report_path,
@@ -193,14 +200,34 @@ def _report_and_check(
         number_groups=number_groups,
         pages=doc.page_count,
         mode=mode,
+        postprocess=postprocess,
+        review_required=review_required,
+        numbers_ocr=numbers_ocr,
     )
-    return {
+
+    # Post-processing status check: a failed RTL/mixed-run step can leave the
+    # DOCX with wrong bidi behaviour, so it fails the run unless the caller
+    # explicitly accepts it. The failure is in the report either way.
+    warning = None
+    for step in postprocess or []:
+        if step.get("result") == "failed":
+            msg = f"post-processing step '{step.get('step', 'unknown')}' failed"
+            if not getattr(args, "allow_postprocess_failure", False):
+                raise CliError(msg, exit_code=7)
+            warning = msg
+
+    result = {
         "coverage": coverage,
         "number_groups": number_groups,
         "report": report_path,
         "low_confidence_count": len(low_confidence),
         "numbers_flagged": len(numbers),
+        "numbers_ocr_count": len(numbers_ocr),
+        "review_required": review_required,
     }
+    if warning:
+        result["warning"] = warning
+    return result
 
 
 def cmd_info(args) -> dict:
@@ -259,9 +286,11 @@ def cmd_pdf2docx(args) -> dict:
             )
             pages_ocr = int(summary.get("pages_ocr", 0))
             low_confidence = list(summary.get("low_confidence", []))
+            numbers_ocr = list(summary.get("numbers_ocr", []))
         else:
             elements = []
             low_confidence = []
+            numbers_ocr = []
             ocr_pages = 0
             text_pages = 0
             ocr_fallback = 0
@@ -292,9 +321,11 @@ def cmd_pdf2docx(args) -> dict:
                             page_elements = elements_from_text_page(
                                 page, dpi=args.dpi
                             )
-                            low_confidence.extend(
-                                low_confidence_words(page_elements)
+                            low, nums = low_confidence_words(
+                                page_elements, page=page.number + 1
                             )
+                            low_confidence.extend(low)
+                            numbers_ocr.extend(nums)
                             continue
                         raise
                 else:
@@ -303,7 +334,9 @@ def cmd_pdf2docx(args) -> dict:
                         page, dpi=args.dpi
                     )
                 elements.extend(page_elements)
-                low_confidence.extend(low_confidence_words(page_elements))
+                low, nums = low_confidence_words(page_elements, page=page.number + 1)
+                low_confidence.extend(low)
+                numbers_ocr.extend(nums)
 
             all_elements = elements
             summary = build(elements, out, font=args.font)
@@ -326,10 +359,12 @@ def cmd_pdf2docx(args) -> dict:
                 mode=mode,
                 pages_ocr=pages_ocr,
                 low_confidence=low_confidence,
+                numbers_ocr=numbers_ocr,
                 numbers=_numbers(
                     elements=all_elements or None,
                     words=source_words(doc) if not pages_ocr else None,
                 ),
+                postprocess=summary.get("postprocess", []),
             )
         )
 
@@ -626,6 +661,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="fail below this editable-word coverage (default 98; 0 disables)",
     )
     common.add_argument("--report", default=None, help="path for review JSON")
+    common.add_argument(
+        "--allow-postprocess-failure",
+        action="store_true",
+        help="exit 0 even if an RTL/mixed-run post-processing step failed "
+        "(the failure is still written to the report)",
+    )
     common.add_argument(
         "--allow-low-coverage",
         action="store_true",

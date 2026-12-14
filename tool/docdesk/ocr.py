@@ -28,6 +28,7 @@ from pytesseract import Output
 from .pdftext import (
     ARABIC_RE,
     LETTER_RE,
+    _is_single_arabic,
     clean_text,
     mark_tokens,
     normalise_token,
@@ -58,6 +59,11 @@ class Line:
     confidence: float | None = None
     low_words: list[str] = field(default_factory=list)
     standalone: bool = False
+    # Per-word OCR records (text, confidence, bbox) and the tokens that contain
+    # a digit. number_words is only filled for OCR pages (flag_numbers=True), so
+    # digital PDFs never ask the reviewer to re-check their numbers.
+    words: list[dict] = field(default_factory=list)
+    number_words: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -81,6 +87,9 @@ class Para:
 class Table:
     rows: list[list[str]]
     bbox: tuple[float, float, float, float]
+    # OCR tables only: cell texts to highlight and the report entries for them.
+    flagged_cells: list[str] = field(default_factory=list)
+    number_flags: list[dict] = field(default_factory=list)
 
 
 Element = Para | Table
@@ -112,6 +121,27 @@ def _center(w: dict) -> tuple[float, float]:
     return ((w["x0"] + w["x1"]) / 2, (w["y0"] + w["y1"]) / 2)
 
 
+_ARABIC_INDIC_TO_WESTERN = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_WESTERN_TO_ARABIC_INDIC = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+_EASTERN_DIGITS = "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹"
+
+
+def unify_digit_script(text: str) -> str:
+    """Make one token use one digit script.
+
+    A single number never mixes 2026 and ٢٠٢٦ digits, so a token that does is an
+    OCR slip ("101٠"). The minority digits are converted to the majority script
+    (Western on a tie). Tokens that use one script are returned unchanged.
+    """
+    eastern = sum(ch in _EASTERN_DIGITS for ch in text)
+    western = sum("0" <= ch <= "9" for ch in text)
+    if not eastern or not western:
+        return text
+    if eastern > western:
+        return text.translate(_WESTERN_TO_ARABIC_INDIC)
+    return text.translate(_ARABIC_INDIC_TO_WESTERN)
+
+
 def _words(image: Image.Image, lang: str, psm: int, timeout: int = 180) -> list[dict]:
     try:
         data = pytesseract.image_to_data(
@@ -129,7 +159,7 @@ def _words(image: Image.Image, lang: str, psm: int, timeout: int = 180) -> list[
         ) from exc
     words = []
     for i, raw in enumerate(data["text"]):
-        text = strip_bidi((raw or "").strip())
+        text = unify_digit_script(strip_bidi((raw or "").strip()))
         if not text:
             continue
         try:
@@ -336,7 +366,37 @@ def _order_row(row: list[dict]) -> list[dict]:
     return out
 
 
-def _stamp_lines(words: list[dict], dpi: int) -> tuple[list[Line], list[dict]]:
+_TOKEN_STRIP = "().،؛؟!:\"'"
+
+
+def has_digit(text: str) -> bool:
+    """True for Western, Arabic-Indic and Persian digits."""
+    return any(ch.isdigit() for ch in text)
+
+
+def _key(text: str) -> str:
+    """The form of a token the DOCX writer matches against (see _add_para_runs)."""
+    return clean_text(text).strip(_TOKEN_STRIP)
+
+
+def _word_records(ordered: list[dict]) -> list[dict]:
+    return [
+        {
+            "text": w["text"],
+            "confidence": float(w.get("confidence", 100.0)),
+            "bbox": (w["x0"], w["y0"], w["x1"], w["y1"]),
+        }
+        for w in ordered
+    ]
+
+
+def _flag_tokens(ordered: list[dict], flag_numbers: bool) -> tuple[list[str], list[str]]:
+    low = [_key(w["text"]) for w in ordered if w.get("confidence", 100.0) < 30]
+    nums = [_key(w["text"]) for w in ordered if flag_numbers and has_digit(w["text"])]
+    return [t for t in low if t], [t for t in nums if t]
+
+
+def _stamp_lines(words: list[dict], dpi: int, flag_numbers: bool = False) -> tuple[list[Line], list[dict]]:
     """Pull single letters on a curved stamp out of the normal line flow.
 
     A round seal is encoded as one word per character along an arc. Clustering
@@ -401,12 +461,10 @@ def _stamp_lines(words: list[dict], dpi: int) -> tuple[list[Line], list[dict]]:
                 / dpi
                 * GLYPH_HEIGHT_TO_PT,
                 confidence=min(w.get("confidence", 100.0) for w in ordered),
-                low_words=[
-                    w["text"]
-                    for w in ordered
-                    if w.get("confidence", 100.0) < 30
-                ],
+                low_words=_flag_tokens(ordered, flag_numbers)[0],
                 standalone=True,
+                words=_word_records(ordered),
+                number_words=_flag_tokens(ordered, flag_numbers)[1],
             )
         )
     if not stamp_ids:
@@ -414,10 +472,10 @@ def _stamp_lines(words: list[dict], dpi: int) -> tuple[list[Line], list[dict]]:
     return lines, [word for word in words if id(word) not in stamp_ids]
 
 
-def _cluster_lines(words: list[dict], dpi: int) -> list[Line]:
+def _cluster_lines(words: list[dict], dpi: int, flag_numbers: bool = False) -> list[Line]:
     if not words:
         return []
-    stamp, words = _stamp_lines(words, dpi)
+    stamp, words = _stamp_lines(words, dpi, flag_numbers)
     if not words:
         return stamp
     heights = sorted(w["y1"] - w["y0"] for w in words)
@@ -447,7 +505,9 @@ def _cluster_lines(words: list[dict], dpi: int) -> list[Line]:
                 bbox=box,
                 size_pt=size,
                 confidence=min(confs) if confs else None,
-                low_words=[w["text"] for w in row if w.get("confidence", 100.0) < 30],
+                low_words=_flag_tokens(ordered, flag_numbers)[0],
+                words=_word_records(ordered),
+                number_words=_flag_tokens(ordered, flag_numbers)[1],
             )
         )
     if stamp:
@@ -473,6 +533,159 @@ def _paragraphs(lines: list[Line]) -> list[Para]:
                 continue
         paras.append(Para(lines=[line]))
     return paras
+
+
+def _detect_borderless_tables(
+    words: list[dict], dpi: int
+) -> tuple[list[Table], list[dict]]:
+    """Detect borderless tables from free words.
+
+    Looks for groups of rows where words align into consistent columns
+    separated by very large horizontal gaps. Only fires when at least three
+    rows share the same column positions, to avoid false positives on ordinary
+    paragraphs. Returns (table_elements, remaining_words).
+    """
+    if len(words) < 6:
+        return [], words
+
+    # Sort by y-centre, then x-centre (RTL: right to left)
+    sorted_words = sorted(words, key=lambda w: (_center(w)[1], -w["x0"]))
+
+    # Group into rows by y-proximity
+    rows: list[list[dict]] = []
+    current_row: list[dict] = []
+    for w in sorted_words:
+        cy = _center(w)[1]
+        h = w["y1"] - w["y0"]
+        if current_row and abs(cy - _center(current_row[-1])[1]) <= h * 0.6:
+            current_row.append(w)
+        else:
+            if current_row:
+                rows.append(current_row)
+            current_row = [w]
+    if current_row:
+        rows.append(current_row)
+
+    # Find rows with very large x-gaps between consecutive words (>100 pt).
+    # Normal prose rarely has gaps this big; table columns do.
+    candidate_rows: list[list[dict]] = []
+    for row in rows:
+        if len(row) < 2:
+            continue
+        row_sorted = sorted(row, key=lambda w: -w["x0"])  # right to left
+        has_big_gap = False
+        for i in range(len(row_sorted) - 1):
+            gap = row_sorted[i]["x0"] - row_sorted[i + 1]["x1"]
+            if gap > 100:  # very large column split
+                has_big_gap = True
+                break
+        if has_big_gap:
+            candidate_rows.append(row_sorted)
+
+    if len(candidate_rows) < 3:
+        return [], words
+
+    # Cluster word x-ranges into column positions
+    all_ranges: list[tuple[float, float]] = []
+    for row in candidate_rows:
+        for w in row:
+            all_ranges.append((w["x0"], w["x1"]))
+    all_ranges.sort(key=lambda r: -r[0])
+
+    columns: list[list[float]] = []
+    for x0, x1 in all_ranges:
+        placed = False
+        for col in columns:
+            if not (x1 < col[0] - 10 or x0 > col[1] + 10):
+                col[0] = min(col[0], x0)
+                col[1] = max(col[1], x1)
+                placed = True
+                break
+        if not placed:
+            columns.append([x0, x1])
+
+    columns.sort(key=lambda c: -c[0])  # right to left
+    if len(columns) < 2:
+        return [], words
+
+    # Table must span a significant width
+    table_width = columns[0][0] - columns[-1][1]
+    if table_width < 150:
+        return [], words
+
+    ncols = len(columns)
+
+    # Column boundaries must be consistent across rows (within 5 pt).
+    # Reject if any column's position drifts more than 5 pt from the median.
+    col_medians = [(c[0] + c[1]) / 2 for c in columns]
+    for row in candidate_rows:
+        row_centers = []
+        for w in row:
+            cx = _center(w)[0]
+            # Assign to nearest column
+            best_ci, best_d = -1, float("inf")
+            for ci, cm in enumerate(col_medians):
+                d = abs(cx - cm)
+                if d < best_d:
+                    best_d, best_ci = d, ci
+            if best_ci >= 0 and best_d < 40:
+                row_centers.append((best_ci, cx))
+        # Check each column's position is consistent
+        for ci in range(len(columns)):
+            col_xs = [cx for c, cx in row_centers if c == ci]
+            if len(col_xs) >= 2:
+                spread = max(col_xs) - min(col_xs)
+                if spread > 8:
+                    return [], words
+
+    # Assign each candidate row's words to columns
+    used_word_ids: set[int] = set()
+    grid_rows: list[list[str]] = []
+    for row in candidate_rows:
+        row_cells = [""] * len(columns)
+        for w in row:
+            cx = _center(w)[0]
+            best_col, best_dist = -1, float("inf")
+            for ci, (c0, c1) in enumerate(columns):
+                cc = (c0 + c1) / 2
+                dist = abs(cx - cc)
+                if dist < best_dist:
+                    best_dist, best_col = dist, ci
+            if best_col >= 0 and best_dist < 40:
+                if row_cells[best_col]:
+                    row_cells[best_col] += " "
+                row_cells[best_col] += w["text"]
+                used_word_ids.add(id(w))
+        if sum(1 for c in row_cells if c.strip()) >= 2:
+            grid_rows.append(row_cells)
+
+    if len(grid_rows) < 3:
+        return [], words
+
+    ncols = len(columns)
+
+    # Every column must have content in at least half the rows
+    for c in range(ncols):
+        filled = sum(1 for r in grid_rows if r[c].strip())
+        if filled < len(grid_rows) * 0.5:
+            return [], words
+
+    grid = [["" for _ in range(ncols)] for _ in range(len(grid_rows))]
+    for r, row_cells in enumerate(grid_rows):
+        for c in range(ncols):
+            grid[r][c] = row_cells[c]
+
+    used_words = [w for w in words if id(w) in used_word_ids]
+    table_bbox = (
+        min(w["x0"] for w in used_words),
+        min(w["y0"] for w in used_words),
+        max(w["x1"] for w in used_words),
+        max(w["y1"] for w in used_words),
+    )
+
+    table = Table(rows=grid, bbox=table_bbox)
+    remaining = [w for w in words if id(w) not in used_word_ids]
+    return [table], remaining
 
 
 def _page_tables(page: pymupdf.Page, dpi: int) -> list[tuple[tuple, int, int, list]]:
@@ -670,7 +883,9 @@ def ocr_page(
         else:
             free.append(w)
 
-    elements: list[Element] = list(_paragraphs(_cluster_lines(free, dpi)))
+    elements: list[Element] = list(
+        _paragraphs(_cluster_lines(free, dpi, flag_numbers=True))
+    )
 
     for idx, (bbox, rows, cols, cells) in enumerate(tables_meta):
         grid = [["" for _ in range(cols)] for _ in range(rows)]
@@ -722,27 +937,79 @@ def ocr_page(
             if not current.strip() or latin_missing:
                 grid[r][c] = _cell_order(text)
 
-        elements.append(Table(rows=grid, bbox=bbox))
+        table = Table(rows=grid, bbox=bbox)
+        for (r, c), cell in cell_of.items():
+            text = grid[r][c]
+            tokens = [t for t in text.split() if has_digit(t)]
+            if not tokens:
+                continue
+            # Confidence of the page pass for this cell; None when the cell was
+            # (re)read from a crop, which gives no per-word confidence.
+            ws = buckets.get((r, c))
+            conf = round(min(w.get("confidence", 100.0) for w in ws), 1) if ws else None
+            table.flagged_cells.append(text)
+            for tok in tokens:
+                table.number_flags.append(
+                    {
+                        "word": tok.strip(_TOKEN_STRIP) or tok,
+                        "confidence": conf,
+                        "bbox": [round(v, 1) for v in cell],
+                        "in_table": True,
+                    }
+                )
+        elements.append(table)
 
     elements.sort(key=lambda e: (e.bbox[1], e.bbox[0]))
     return elements
 
 
-def low_confidence_words(elements: list[Element]) -> list[dict]:
-    """Words the reviewer must check, collected from highlighted OCR lines."""
-    report: list[dict] = []
+def low_confidence_words(
+    elements: list[Element], page: int | None = None
+) -> tuple[list[dict], list[dict]]:
+    """What the reviewer must check on OCR pages.
+
+    Returns (low_conf, numbers):
+      low_conf  words OCR read with under 30% confidence (per-word confidence)
+      numbers   every token containing a digit, whatever its confidence
+
+    Digital pages have no flagged tokens, so both lists come back empty for them.
+    """
+    low_conf: list[dict] = []
+    numbers: list[dict] = []
+
+    def entry(word, conf, bbox):
+        item = {
+            "word": word,
+            "confidence": None if conf is None else round(float(conf), 1),
+            "bbox": [round(v, 1) for v in bbox],
+        }
+        if page is not None:
+            item["page"] = page
+        return item
+
     for el in elements:
-        if isinstance(el, Para):
-            for line in el.lines:
+        if isinstance(el, Table):
+            for flag in el.number_flags:
+                item = dict(flag)
+                if page is not None:
+                    item["page"] = page
+                numbers.append(item)
+            continue
+        for line in el.lines:
+            if not line.words:
+                # Hand-built lines (and old callers) only carry low_words.
                 for word in line.low_words:
-                    report.append(
-                        {
-                            "word": word,
-                            "confidence": round(line.confidence or 0.0, 1),
-                            "bbox": [round(v, 1) for v in line.bbox],
-                        }
-                    )
-    return report
+                    low_conf.append(entry(word, line.confidence or 0.0, line.bbox))
+                continue
+            for w in line.words:
+                key = _key(w["text"])
+                if not key:
+                    continue
+                if w["confidence"] < 30:
+                    low_conf.append(entry(key, w["confidence"], w["bbox"]))
+                if line.number_words and has_digit(w["text"]):
+                    numbers.append(entry(key, w["confidence"], w["bbox"]))
+    return low_conf, numbers
 
 
 def _faint_regions(page: pymupdf.Page):
@@ -914,6 +1181,93 @@ def _split_mixed_script_word(word: dict, words: list[dict], chars: list[dict]):
     return parts or [word]
 
 
+def _make_positioned_word(
+    raw: str, boxes: list[tuple[float, float, float, float]]
+) -> dict:
+    """One positioned word: raw text plus the bbox in PDF points (union of char boxes)."""
+    return {
+        "raw": raw,
+        "x0": min(b[0] for b in boxes),
+        "y0": min(b[1] for b in boxes),
+        "x1": max(b[2] for b in boxes),
+        "y1": max(b[3] for b in boxes),
+    }
+
+
+def _merge_run(
+    buffer: list[tuple[str, list[tuple[float, float, float, float]]]]
+) -> dict:
+    """Fuse a run of single-letter Arabic tokens into one positioned word."""
+    raw = "".join(text for text, _ in buffer)
+    all_boxes = [box for _, boxes in buffer for box in boxes]
+    return _make_positioned_word(raw, all_boxes)
+
+
+def _span_rejoin_words(page: pymupdf.Page, faint) -> list[dict]:
+    """Positioned words from the text layer, fragmented Arabic letters rejoined.
+
+    Some Arabic PDFs store each glyph as a separate spaced token ("ف ص ل")
+    with double spaces between real words. This rebuilds whole words ("فصل")
+    from the character positions so every letter stays editable as a whole word.
+    Boxes are in PDF points, matching ``page.get_text("words")``; the caller
+    scales them to the render DPI.
+    """
+    raw_words: list[dict] = []
+    for block in page.get_text("rawdict")["blocks"]:
+        if block["type"] != 0:
+            continue
+        for line in block["lines"]:
+            for span in line["spans"]:
+                chars = [c for c in span["chars"]]
+                if not chars:
+                    continue
+                raw_text = strip_bidi(
+                    unicodedata.normalize("NFKC", "".join(c["c"] for c in chars))
+                )
+                if not raw_text.strip():
+                    continue
+                if _is_faint_word(span["bbox"], raw_text, faint):
+                    continue
+                texts = [
+                    strip_bidi(unicodedata.normalize("NFKC", c["c"])) for c in chars
+                ]
+                boxes = [c["bbox"] for c in chars]
+                n = len(texts)
+                i = 0
+                new_group = True
+                tokens: list[tuple[str, list, bool]] = []
+                while i < n:
+                    if texts[i] == " ":
+                        i += 1
+                        continue
+                    tok_text, tok_boxes = [], []
+                    while i < n and texts[i] != " ":
+                        tok_text.append(texts[i])
+                        tok_boxes.append(boxes[i])
+                        i += 1
+                    nspaces = 0
+                    while i < n and texts[i] == " ":
+                        nspaces += 1
+                        i += 1
+                    tokens.append(("".join(tok_text), tok_boxes, new_group))
+                    new_group = nspaces >= 2
+                buffer: list[tuple[str, list]] = []
+                for text, tok_boxes, ng in tokens:
+                    if ng and buffer:
+                        raw_words.append(_merge_run(buffer))
+                        buffer = []
+                    if _is_single_arabic(text):
+                        buffer.append((text, tok_boxes))
+                    else:
+                        if buffer:
+                            raw_words.append(_merge_run(buffer))
+                            buffer = []
+                        raw_words.append(_make_positioned_word(text, tok_boxes))
+                if buffer:
+                    raw_words.append(_merge_run(buffer))
+    return raw_words
+
+
 def elements_from_text_page(
     page: pymupdf.Page, dpi: int = 300, faint=None
 ) -> list[Element]:
@@ -926,17 +1280,11 @@ def elements_from_text_page(
     scale = dpi / 72.0
     if faint is None:
         faint = _faint_regions(page)
-    raw_words: list[dict] = []
-    # Start from PDF *words*, not spans. A single span can contain an Arabic
-    # word and an email address with no space character, while word extraction
-    # correctly separates them by their glyph gaps. Span-based reconstruction
-    # silently fused those tokens and broke editable-word coverage.
-    for x0, y0, x1, y1, raw, *_ in page.get_text("words"):
-        if not raw.strip() or _is_faint_word((x0, y0, x1, y1), raw, faint):
-            continue
-        raw_words.append(
-            {"raw": raw, "x0": x0, "y0": y0, "x1": x1, "y1": y1}
-        )
+    # Start from PDF *spans* and rejoin Arabic letters that the text layer
+    # stored as separate spaced tokens ("ف ص ل" -> "فصل"). Plain word extraction
+    # keeps those letters as separate tokens, which produces uneditable,
+    # unreadable output; rejoining keeps every letter editable as a whole word.
+    raw_words = _span_rejoin_words(page, faint)
     mixed = any(
         ARABIC_RE.search(word["raw"])
         and (re.search(r"[A-Za-z]", word["raw"]) or re.search(r"\d", word["raw"]))
@@ -974,7 +1322,11 @@ def elements_from_text_page(
         else:
             free.append(word)
 
+    # Detect borderless tables (no vector rules) from the remaining free words.
+    borderless_tables, free = _detect_borderless_tables(free, dpi)
+
     elements: list[Element] = list(_paragraphs(_cluster_lines(free, dpi)))
+    elements.extend(borderless_tables)
 
     for idx, (bbox, rows, cols, cells) in enumerate(tables_meta):
         grid = [["" for _ in range(cols)] for _ in range(rows)]

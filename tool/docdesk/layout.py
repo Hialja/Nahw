@@ -25,13 +25,15 @@ import numpy as np
 
 from . import drawing, ocr
 from .clean import DEFAULT_FONT
-from .docxbuild import embed_fonts
+from .docxbuild import embed_fonts, harden_rtl, split_mixed_runs
 from .pdftext import (
     ARABIC_RE,
     LETTER_RE,
     mark_tokens,
     needs_ocr,
+    rejoin_fragmented_text,
     strip_bidi,
+    strip_control_chars,
 )
 
 
@@ -203,11 +205,13 @@ def _fill_mask(mask, bbox, scale: int) -> None:
 
 
 def _erase_opaque_text(full, base, page, traces, scale: int = 3) -> Image.Image:
-    """Remove solid text and raster images from a rendered page.
+    """Remove solid text from a rendered page.
 
     Only the boxes of fully opaque text are touched, so the faint watermark
     survives. Masked pixels are taken from `base` (the vector artwork) rather
     than painted white, so the colour and opacity underneath the text stay.
+    Inline images are deliberately left in place so they show through behind
+    the transparent text boxes instead of being erased.
     """
     if base.size != full.size:
         base = base.resize(full.size)
@@ -223,8 +227,6 @@ def _erase_opaque_text(full, base, page, traces, scale: int = 3) -> Image.Image:
                     continue
                 for c in span["chars"]:
                     _fill_mask(mask, c["bbox"], scale)
-    for info in page.get_image_info():
-        _fill_mask(mask, info["bbox"], scale)
     if not mask.any():
         return full
     # Only replace pixels that actually differ from the artwork; a faint mark
@@ -424,11 +426,22 @@ def _text_spans(para, page, font, traces):
                 chars = [c for c in span["chars"] if c["c"].strip() or c["c"] == " "]
                 if not chars:
                     continue
-                text = unicodedata.normalize("NFKC", strip_bidi("".join(c["c"] for c in chars)))
+                text = rejoin_fragmented_text(
+                    unicodedata.normalize(
+                        "NFKC", strip_bidi(strip_control_chars("".join(c["c"] for c in chars)))
+                    )
+                )
                 if not text.strip():
                     continue
-                bold = bool(span["flags"] & 16 or "Bold" in span["font"])
-                italic = bool(span["flags"] & 2)
+                font_name = span["font"].lower()
+                bold = bool(
+                    span["flags"] & 16
+                    or any(h in font_name for h in ("bold", "bd", "black", "heavy"))
+                )
+                italic = bool(
+                    span["flags"] & 2
+                    or any(h in font_name for h in ("italic", "oblique"))
+                )
                 if not _is_mixed(text):
                     _textbox(para, text, *span["bbox"], span["size"], bold,
                              italic, span["color"], font)
@@ -438,6 +451,7 @@ def _text_spans(para, page, font, traces):
                 # directional boxes stop bidi from placing ":" and "/" correctly
                 # and made the Arabic run overlap the digits.
                 mixed = _logical_mixed(chars, rtl=_arabic_ratio(text) >= 0.5)
+                mixed = strip_control_chars(mixed)
                 if mixed.strip():
                     _textbox(para, mixed, *span["bbox"], span["size"], bold,
                              italic, span["color"], font)
@@ -446,7 +460,7 @@ def _text_spans(para, page, font, traces):
 
 
 def _ocr_lines(para, page, font, dpi, lang, psm, faint=None, timeout=180,
-               low_out=None):
+               low_out=None, numbers_out=None):
     """Place one editable text box per OCR line, not per word."""
     image = ocr.render(page, dpi)
     primary = ocr._words(image, lang, psm, timeout=timeout)
@@ -474,7 +488,7 @@ def _ocr_lines(para, page, font, dpi, lang, psm, faint=None, timeout=180,
     ]
     if not primary:
         raise ocr.OcrFailure("OCR produced no words; refusing to write an empty page")
-    lines = ocr._cluster_lines(primary, dpi)
+    lines = ocr._cluster_lines(primary, dpi, flag_numbers=True)
     kept = []
     count = 0
     for line in lines:
@@ -488,7 +502,7 @@ def _ocr_lines(para, page, font, dpi, lang, psm, faint=None, timeout=180,
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         if faint and ocr._is_faint_word((cx, cy, cx, cy), line.text, faint):
             continue
-        uncertain = bool(line.low_words)
+        uncertain = bool(line.low_words or line.number_words)
         _textbox(
             para, line.text, x0, y0, x1, y1,
             max(7.0, line.size_pt), False, False, 0, font,
@@ -496,8 +510,14 @@ def _ocr_lines(para, page, font, dpi, lang, psm, faint=None, timeout=180,
         )
         kept.append(line)
         count += 1
-    if low_out is not None:
-        low_out.extend(ocr.low_confidence_words([ocr.Para(lines=kept)]))
+    if low_out is not None or numbers_out is not None:
+        low_conf, numbers = ocr.low_confidence_words(
+            [ocr.Para(lines=kept)], page=page.number + 1
+        )
+        if low_out is not None:
+            low_out.extend(low_conf)
+        if numbers_out is not None:
+            numbers_out.extend(numbers)
     return count
 
 
@@ -522,6 +542,7 @@ def build_layout(
     ocr_pages = 0
     ocr_fallback = 0
     low_confidence: list[dict] = []
+    numbers_ocr: list[dict] = []
 
     for index, page in enumerate(source):
         if index == 0:
@@ -548,6 +569,7 @@ def build_layout(
                 text_boxes += _ocr_lines(
                     para, page, font, dpi, lang, psm,
                     timeout=timeout, low_out=low_confidence,
+                    numbers_out=numbers_ocr,
                 )
             except ocr.OcrFailure:
                 # OCR failed on this page. If the page has an embedded text
@@ -572,6 +594,10 @@ def build_layout(
 
     doc.save(out_path)
     embed_fonts(out_path, font)
+
+    rtl_status = harden_rtl(out_path)
+    mixed_status = split_mixed_runs(out_path)
+
     result = {
         "text_boxes": text_boxes,
         "shapes": shapes,
@@ -579,7 +605,9 @@ def build_layout(
         "pages_ocr": ocr_pages,
         "pages_ocr_fallback": ocr_fallback,
         "low_confidence": low_confidence,
+        "numbers_ocr": numbers_ocr,
         "mode": "layout",
+        "postprocess": [rtl_status, mixed_status],
     }
     if owned:
         source.close()

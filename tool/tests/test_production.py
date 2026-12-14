@@ -849,3 +849,177 @@ class BenchmarkTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScanReviewTests(unittest.TestCase):
+    """What a reviewer is told about scanned pages (numbers and doubtful words)."""
+
+    @staticmethod
+    def _synthetic_scan(tmp: Path) -> Path:
+        pdf = Path(tmp) / "scan.pdf"
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((60, 100), "CASE 4417 DATED 2026", fontsize=18, fontname="helv")
+        doc.save(str(pdf))
+        doc.close()
+        return pdf
+
+    def test_every_digit_token_is_reported_whatever_its_confidence(self):
+        from docdesk.ocr import low_confidence_words
+
+        def word(text, conf):
+            return {"text": text, "confidence": conf, "bbox": (0.0, 0.0, 10.0, 5.0)}
+
+        line = Line(
+            text="abc 2026 4417",
+            bbox=(0, 0, 40, 10),
+            size_pt=12,
+            confidence=10,
+            low_words=["abc"],
+            words=[word("abc", 10.0), word("2026", 99.0), word("4417", 95.0)],
+            number_words=["2026", "4417"],
+        )
+        low, numbers = low_confidence_words([Para(lines=[line])], page=3)
+        self.assertEqual([x["word"] for x in low], ["abc"])
+        self.assertEqual([x["word"] for x in numbers], ["2026", "4417"])
+        self.assertEqual(numbers[0]["confidence"], 99.0)
+        self.assertEqual({x["page"] for x in numbers}, {3})
+
+    def test_digital_lines_are_never_reported(self):
+        from docdesk.ocr import low_confidence_words
+
+        line = Line(
+            text="2026", bbox=(0, 0, 40, 10), size_pt=12, confidence=100,
+            words=[{"text": "2026", "confidence": 100.0, "bbox": (0.0, 0.0, 9.0, 5.0)}],
+        )
+        self.assertEqual(low_confidence_words([Para(lines=[line])]), ([], []))
+
+    def test_flagged_numbers_and_table_cells_are_highlighted_in_docx(self):
+        from docdesk.ocr import Table
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "n.docx"
+            build(
+                [
+                    Para(lines=[Line(text="رقم 2026 تم", bbox=(0, 0, 40, 10),
+                                     size_pt=12, number_words=["2026"])]),
+                    Table(rows=[["أ", "ب"], ["1500", "نص"]], bbox=(0, 20, 40, 60),
+                          flagged_cells=["1500"]),
+                ],
+                str(out),
+            )
+            root = document_root(out)
+        highlighted = []
+        for run in root.iter(f"{{{W_NS}}}r"):
+            if run.find(f".//{{{W_NS}}}highlight") is not None:
+                highlighted.append("".join(t.text or "" for t in run.iter(f"{{{W_NS}}}t")))
+        self.assertIn("2026", "".join(highlighted))
+        self.assertIn("1500", highlighted)
+        self.assertNotIn("نص", highlighted)
+
+    def test_scan_report_lists_numbers_in_every_mode(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract not installed")
+        for mode in ("layout", "compatible", "text"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                pdf = self._synthetic_scan(Path(tmp))
+                out = Path(tmp) / "o.docx"
+                args = build_parser().parse_args(
+                    ["pdf2docx", str(pdf), "-o", str(out), "--force-ocr",
+                     "--lang", "eng", "--mode", mode]
+                )
+                self.assertEqual(_run(args), 0)
+                report = json.loads(out.with_suffix(".report.json").read_text())
+                self.assertTrue(report["numbers_ocr"], "no numbers reported")
+                for entry in report["low_confidence"] + report["numbers_ocr"]:
+                    self.assertIsInstance(entry, dict)
+                    self.assertTrue({"word", "confidence", "bbox", "page"} <= set(entry))
+                digits = "".join(e["word"] for e in report["numbers_ocr"])
+                self.assertTrue(any(ch.isdigit() for ch in digits))
+                self.assertTrue(report["review_required"])
+                root = document_root(out)
+                self.assertTrue(root.findall(f".//{{{W_NS}}}highlight"),
+                                "numbers are not highlighted in the DOCX")
+
+    def test_digital_pdf_has_nothing_to_review(self):
+        for mode in ("layout", "compatible"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "o.docx"
+                args = build_parser().parse_args(
+                    ["pdf2docx", str(FIXTURE_DIR / "mock_arabic_legal_contract.pdf"),
+                     "-o", str(out), "--mode", mode, "--no-ocr"]
+                )
+                self.assertEqual(_run(args), 0)
+                report = json.loads(out.with_suffix(".report.json").read_text())
+                self.assertEqual(report["low_confidence"], [])
+                self.assertEqual(report["numbers_ocr"], [])
+                self.assertFalse(report["review_required"])
+
+
+class PostprocessTests(unittest.TestCase):
+    """A failing post-processing step must be visible and change the exit code.
+
+    Runs the CLI in a subprocess against a copy of the package whose
+    harden_rtl.py always fails, so no module state leaks into other tests.
+    """
+
+    def _run_broken(self, *extra):
+        import subprocess
+        import sys
+
+        pkg = Path(__file__).resolve().parents[1] / "docdesk"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            shutil.copytree(pkg, tmp / "docdesk", ignore=shutil.ignore_patterns("__pycache__"))
+            (tmp / "docdesk" / "harden_rtl.py").write_text(
+                "import sys\nsys.stderr.write('forced failure')\nsys.exit(3)\n"
+            )
+            out = tmp / "o.docx"
+            proc = subprocess.run(
+                [sys.executable, "-m", "docdesk.cli", "pdf2docx",
+                 str(FIXTURE_DIR / "mock_arabic_legal_contract.pdf"),
+                 "-o", str(out), "--no-ocr", *extra],
+                capture_output=True, text=True, cwd=tmp,
+                env={**os.environ, "PYTHONPATH": str(tmp)},
+            )
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            return proc.returncode, report
+
+    def test_harden_rtl_failure_exits_7_and_is_in_the_report(self):
+        code, report = self._run_broken()
+        self.assertEqual(code, 7)
+        steps = {s["step"]: s for s in report["postprocess"]}
+        self.assertEqual(steps["harden_rtl"]["result"], "failed")
+        self.assertIn("forced failure", steps["harden_rtl"]["reason"])
+
+    def test_allow_flag_keeps_exit_zero_but_still_reports_failure(self):
+        code, report = self._run_broken("--allow-postprocess-failure")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            {s["step"]: s["result"] for s in report["postprocess"]}["harden_rtl"], "failed"
+        )
+
+    def test_healthy_run_reports_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "o.docx"
+            args = build_parser().parse_args(
+                ["pdf2docx", str(FIXTURE_DIR / "mock_arabic_legal_contract.pdf"),
+                 "-o", str(out), "--no-ocr"]
+            )
+            self.assertEqual(_run(args), 0)
+            report = json.loads(out.with_suffix(".report.json").read_text())
+        self.assertTrue(report["postprocess"])
+        self.assertTrue(all(s["result"] == "ok" for s in report["postprocess"]))
+
+
+class DigitScriptTests(unittest.TestCase):
+    def test_mixed_digit_tokens_are_unified_and_clean_tokens_untouched(self):
+        from docdesk.ocr import unify_digit_script
+
+        self.assertEqual(unify_digit_script("101٠"), "1010")        # mostly Western
+        self.assertEqual(unify_digit_script("٢٠٢6"), "٢٠٢٦")        # mostly Arabic-Indic
+        self.assertEqual(unify_digit_script("1٢"), "12")            # tie -> Western
+        self.assertEqual(unify_digit_script("2026"), "2026")
+        self.assertEqual(unify_digit_script("٢٠٢٦"), "٢٠٢٦")
+        self.assertEqual(unify_digit_script("مادة"), "مادة")
+        self.assertEqual(unify_digit_script("مادة 5"), "مادة 5")

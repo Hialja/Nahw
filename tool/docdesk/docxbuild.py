@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import re
 import shutil
+import copy
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -15,6 +19,7 @@ from docx.shared import Cm, Pt
 from lxml import etree
 
 from .ocr import Element, Para, Table
+from .pdftext import split_mixed_script
 
 DEFAULT_FONT = "Noto Naskh Arabic"
 
@@ -27,6 +32,7 @@ _FONT_FILES = {
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+XML_NS = "http://www.w3.org/XML/1998/namespace"
 
 
 def _flag(parent, tag: str, val: str = "1"):
@@ -95,7 +101,7 @@ def _rtl_para(par, align=WD_ALIGN_PARAGRAPH.JUSTIFY):
 
 
 def _rtl_run(run, font: str, size_pt: float, bold: bool = False,
-             highlight: bool = False):
+             highlight: bool = False, is_rtl: bool = True):
     run.font.name = font
     run.font.size = Pt(size_pt)
     run.bold = bold
@@ -112,7 +118,8 @@ def _rtl_run(run, font: str, size_pt: float, bold: bool = False,
     rPr.append(szCs)
     if highlight:
         _flag(rPr, "w:highlight", "yellow")
-    _flag(rPr, "w:rtl")
+    if is_rtl:
+        _flag(rPr, "w:rtl")
 
 
 def _setup(doc: Document, font: str):
@@ -145,16 +152,24 @@ def _body_size(elements: list[Element]) -> float:
 
 def _add_para_runs(par, el: Para, font: str, size: float, bold: bool):
     """Split a paragraph so OCR-uncertain words can be highlighted."""
-    low = {w for line in el.lines for w in line.low_words}
+    low = {
+        w for line in el.lines for w in (*line.low_words, *line.number_words)
+    }
     if not low:
-        _rtl_run(par.add_run(el.text), font, size, bold=bold)
+        for seg_text, is_rtl in split_mixed_script(el.text):
+            run = par.add_run(seg_text)
+            _rtl_run(run, font, size, bold=bold, highlight=False,
+                     is_rtl=is_rtl)
         return
     tokens = el.text.split(" ")
     for i, token in enumerate(tokens):
         key = token.strip("().،؛؟!:\"'")
         # Keep the delimiter: python-docx concatenates run text without it.
         text = token + (" " if i < len(tokens) - 1 else "")
-        _rtl_run(par.add_run(text), font, size, bold=bold, highlight=key in low)
+        for seg_text, is_rtl in split_mixed_script(text):
+            run = par.add_run(seg_text)
+            _rtl_run(run, font, size, bold=bold, highlight=key in low,
+                     is_rtl=is_rtl)
 
 
 def embed_fonts(docx_path: str, font_name: str = DEFAULT_FONT) -> None:
@@ -290,6 +305,112 @@ def embed_fonts(docx_path: str, font_name: str = DEFAULT_FONT) -> None:
         Path(tmp_path).unlink(missing_ok=True)
 
 
+_HARDEN_SCRIPT = Path(__file__).with_name("harden_rtl.py")
+
+
+def harden_rtl(docx_path: str) -> dict[str, str]:
+    """Run the RTL structural hardener on the finished DOCX.
+
+    Returns a status dict: {"step": "harden_rtl", "result": "ok" | "failed"}.
+    Best-effort: a failure here must not break the conversion, but the report
+    must record it so callers can decide whether to proceed.
+    """
+    try:
+        result = subprocess.run(
+            [sys.executable, str(_HARDEN_SCRIPT), docx_path, "--lang", "ar-SA"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            return {"step": "harden_rtl", "result": "failed", "reason": result.stderr.strip()[:120]}
+        return {"step": "harden_rtl", "result": "ok"}
+    except Exception as e:
+        return {"step": "harden_rtl", "result": "failed", "reason": f"{type(e).__name__}: {str(e)[:120]}"}
+
+
+def split_mixed_runs(docx_path: str) -> dict[str, str]:
+    """Split any runs that mix Arabic and Latin text into separate runs.
+
+    Returns a status dict: {"step": "split_mixed_runs", "result": "ok" | "failed"}.
+    Word needs Latin tokens in their own non-rtl run; otherwise Arabic text
+    adjacent to Latin can reorder or strand. This is a safety net for any
+    mixed-script runs that survive the per-writer splitting.
+    """
+    from lxml import etree
+
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    q = lambda t: f"{{{W}}}{t}"
+    RTL_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\u0591-\u07FF]")
+    LATIN_RE = re.compile(r"[A-Za-z]")
+
+    try:
+        with zipfile.ZipFile(docx_path) as zin:
+            entries = {item.filename: zin.read(item.filename) for item in zin.infolist()}
+        xml = entries.get("word/document.xml")
+        if xml is None:
+            return {"step": "split_mixed_runs", "result": "skipped", "reason": "no document.xml"}
+        root = etree.fromstring(xml)
+
+        changed = False
+        # Collect all mixed runs first, then split them. Iterating while
+        # modifying the tree would skip elements.
+        mixed_runs = []
+        for r in root.iter(q("r")):
+            t = r.find(q("t"))
+            if t is None or not t.text:
+                continue
+            txt = t.text
+            if RTL_RE.search(txt) and LATIN_RE.search(txt):
+                mixed_runs.append(r)
+
+        for r in mixed_runs:
+            parent = r.getparent()
+            if parent is None:
+                continue
+            txt = "".join(t.text or "" for t in r.iter(q("t")))
+            segments = split_mixed_script(txt)
+            if len(segments) <= 1:
+                continue
+
+            rpr = r.find(q("rPr"))
+            idx = list(parent).index(r)
+            for seg_text, seg_is_rtl in reversed(segments):
+                new_r = etree.SubElement(parent, q("r"))
+                if rpr is not None:
+                    new_r.append(copy.deepcopy(rpr))
+                new_rpr = new_r.find(q("rPr"))
+                if seg_is_rtl:
+                    _flag(new_rpr, "w:rtl")
+                else:
+                    rtl_el = new_rpr.find(q("rtl"))
+                    if rtl_el is not None:
+                        new_rpr.remove(rtl_el)
+                new_t = etree.SubElement(new_r, q("t"))
+                if seg_text != seg_text.strip():
+                    new_t.set(f"{{{XML_NS}}}space", "preserve")
+                new_t.text = seg_text
+                parent.insert(idx, new_r)
+            parent.remove(r)
+            changed = True
+
+        if changed:
+            tmp_path = docx_path + ".tmp"
+            entries["word/document.xml"] = etree.tostring(
+                root, xml_declaration=True, encoding="UTF-8", standalone=True
+            )
+            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+                for filename, data in entries.items():
+                    zout.writestr(filename, data)
+            shutil.move(tmp_path, docx_path)
+
+        return {"step": "split_mixed_runs", "result": "ok"}
+    except Exception as e:
+        # Best-effort: a failure here must not break the conversion,
+        # but the report must record it.
+        return {"step": "split_mixed_runs", "result": "failed", "reason": f"{type(e).__name__}: {str(e)[:120]}"}
+
+
 def build(
     elements: list[Element], out_path: str, font: str = DEFAULT_FONT
 ) -> dict:
@@ -314,11 +435,17 @@ def build(
 
     doc.save(out_path)
     embed_fonts(out_path, font)
-    return {
+
+    rtl_status = harden_rtl(out_path)
+    mixed_status = split_mixed_runs(out_path)
+
+    result = {
         "paragraphs": sum(1 for e in elements if isinstance(e, Para)),
         "tables": sum(1 for e in elements if isinstance(e, Table)),
         "body_size_pt": round(body, 1),
+        "postprocess": [rtl_status, mixed_status],
     }
+    return result
 
 
 def _spacer(doc: Document):
@@ -353,4 +480,5 @@ def _add_table(doc: Document, table: Table, font: str):
             _rtl_para(par, WD_ALIGN_PARAGRAPH.RIGHT)
             text = row[c] if c < len(row) else ""
             run = par.add_run(text)
-            _rtl_run(run, font, 10.5, bold=(r == 0))
+            _rtl_run(run, font, 10.5, bold=(r == 0),
+                     highlight=text in table.flagged_cells)

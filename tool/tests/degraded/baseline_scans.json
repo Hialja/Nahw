@@ -1,0 +1,44 @@
+{
+  "files": {
+    "mock_arabic_court_judgment.pdf": {
+      "clean300": {
+        "coverage": 100.0,
+        "source_words": 580,
+        "matched_words": 580,
+        "missing_count": 0
+      }
+    },
+    "mock_arabic_legal_case_report.pdf": {
+      "clean300": {
+        "coverage": 100.0,
+        "source_words": 552,
+        "matched_words": 552,
+        "missing_count": 0
+      }
+    },
+    "mock_arabic_legal_contract.pdf": {
+      "clean300": {
+        "coverage": 100.0,
+        "source_words": 572,
+        "matched_words": 572,
+        "missing_count": 0
+      }
+    },
+    "mock_arabic_legal_notice.pdf": {
+      "clean300": {
+        "coverage": 100.0,
+        "source_words": 393,
+        "matched_words": 393,
+        "missing_count": 0
+      }
+    },
+    "mock_sworn_translator_file.pdf": {
+      "clean300": {
+        "coverage": 100.0,
+        "source_words": 719,
+        "matched_words": 719,
+        "missing_count": 0
+      }
+    }
+  }
+}

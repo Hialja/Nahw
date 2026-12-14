@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -17,9 +18,13 @@ from docx import Document
 from docx.oxml.ns import qn
 
 from .layout import FAINT_OPACITY, _trace_opacity, _traces
-from .pdftext import mark_tokens
-from .pdftext import normalise_token as normalise
-from .pdftext import split_tokens
+from .pdftext import (
+    mark_tokens,
+    normalise_token as normalise,
+    rejoin_fragmented_text,
+    split_tokens,
+    strip_bidi,
+)
 
 
 def _faint_word(bbox, word: str, traces) -> bool:
@@ -50,17 +55,33 @@ def _faint_word(bbox, word: str, traces) -> bool:
 
 
 def source_words(doc: pymupdf.Document, skip_faint: bool = True) -> list[str]:
-    """Words in the PDF text layer, excluding faint watermark text."""
+    """Words in the PDF text layer, excluding faint watermark text.
+
+    Fragmented Arabic text layers store each glyph as a separate spaced token;
+    those letters are rejoined into words so the source word list matches the
+    editable DOCX output word-for-word.
+    """
     words: list[str] = []
     for page in doc:
         traces = _traces(page) if skip_faint else []
-        for x0, y0, x1, y1, text, *_ in page.get_text("words"):
-            if skip_faint and (
-                _faint_word((x0, y0, x1, y1), text, traces)
-                or _trace_opacity((x0, y0, x1, y1), traces) < FAINT_OPACITY
-            ):
+        for block in page.get_text("rawdict")["blocks"]:
+            if block["type"] != 0:
                 continue
-            words.extend(split_tokens([text]))
+            for line in block["lines"]:
+                for span in line["spans"]:
+                    bbox = span["bbox"]
+                    raw_text = "".join(c["c"] for c in span["chars"])
+                    if not raw_text.strip():
+                        continue
+                    if skip_faint and (
+                        _faint_word(bbox, raw_text, traces)
+                        or _trace_opacity(bbox, traces) < FAINT_OPACITY
+                    ):
+                        continue
+                    text = rejoin_fragmented_text(
+                        unicodedata.normalize("NFKC", strip_bidi(raw_text))
+                    )
+                    words.extend(split_tokens([text]))
     return words
 
 
@@ -154,6 +175,9 @@ def write_report(
     number_groups: dict | None = None,
     pages: int | None = None,
     mode: str | None = None,
+    postprocess: list[dict] | None = None,
+    review_required: bool = False,
+    numbers_ocr: list[dict] | None = None,
 ) -> dict:
     """Write one JSON review report next to the converted file."""
     report = {
@@ -163,6 +187,9 @@ def write_report(
         "numbers": numbers or [],
         "pages": pages,
         "mode": mode,
+        "postprocess": postprocess or [],
+        "review_required": review_required,
+        "numbers_ocr": numbers_ocr or [],
     }
     Path(path).write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"

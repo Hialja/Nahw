@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nahw</title>
+<style>
+  :root{--bg:#f6f7f9;--card:#fff;--ink:#1c2430;--mute:#5d6877;--line:#d9dee6;--accent:#0f6b5c;--accent-ink:#fff;--warn:#fff6d6;--warn-line:#e0c14b;--bad:#fde8e8;--bad-line:#d98a8a}
+  @media (prefers-color-scheme:dark){:root{--bg:#14181e;--card:#1c222b;--ink:#e8ecf2;--mute:#9aa6b6;--line:#303846;--accent:#3cb89f;--accent-ink:#0c1512;--warn:#3a3312;--warn-line:#8a7a2c;--bad:#3a1d1d;--bad-line:#8a4a4a}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 "Noto Naskh Arabic","Segoe UI",Tahoma,Arial,sans-serif}
+  main{max-width:760px;margin:0 auto;padding:24px 16px 64px}
+  header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:8px}
+  h1{font-size:1.5rem;margin:0}
+  .sub{color:var(--mute);margin:0 0 20px}
+  .lang button{background:none;border:1px solid var(--line);color:var(--ink);padding:4px 12px;border-radius:8px;cursor:pointer}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:16px}
+  #drop{border:2px dashed var(--line);border-radius:12px;padding:36px 16px;text-align:center;cursor:pointer}
+  #drop.over{border-color:var(--accent)}
+  #drop strong{display:block;font-size:1.1rem;margin-bottom:4px}
+  .opts{margin:16px 0;display:grid;gap:8px}
+  .opts label{display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+  .opts small{display:block;color:var(--mute)}
+  button.primary{background:var(--accent);color:var(--accent-ink);border:0;border-radius:10px;padding:12px 22px;font:inherit;font-weight:600;cursor:pointer}
+  button.primary:disabled{opacity:.5;cursor:default}
+  button.link{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;padding:0;text-decoration:underline}
+  .row{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+  .box{border-radius:10px;padding:12px 14px;margin:12px 0;border:1px solid}
+  .warn{background:var(--warn);border-color:var(--warn-line)}
+  .bad{background:var(--bad);border-color:var(--bad-line)}
+  table{width:100%;border-collapse:collapse;margin-top:8px;font-size:.95rem}
+  th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:start}
+  td.num{direction:ltr;unicode-bidi:isolate;text-align:start;font-variant-numeric:tabular-nums}
+  .scroll{max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:8px}
+  .spin{width:18px;height:18px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:s 1s linear infinite;display:inline-block;vertical-align:middle}
+  @keyframes s{to{transform:rotate(360deg)}}
+  .hide{display:none}
+  .note{color:var(--mute);font-size:.9rem}
+  input[type=password]{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font:inherit}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 id="t_title"></h1>
+    <span class="lang"><button id="langBtn" type="button"></button></span>
+  </header>
+  <p class="sub" id="t_sub"></p>
+
+  <section class="card hide" id="tokenCard">
+    <label for="tokenIn" id="t_token"></label>
+    <div class="row"><input id="tokenIn" type="password" autocomplete="off"><button class="primary" id="tokenOk" type="button"></button></div>
+  </section>
+
+  <section class="card" id="upload">
+    <div id="drop" tabindex="0" role="button">
+      <strong id="t_drop"></strong>
+      <span class="note" id="t_limits"></span>
+      <input id="file" type="file" accept="application/pdf,.pdf" class="hide">
+    </div>
+    <div id="picked" class="note"></div>
+    <div class="opts">
+      <label><input type="radio" name="mode" value="layout" checked><span><b id="t_m1"></b><small id="t_m1d"></small></span></label>
+      <label><input type="radio" name="mode" value="compatible"><span><b id="t_m2"></b><small id="t_m2d"></small></span></label>
+    </div>
+    <button class="primary" id="go" type="button" disabled></button>
+  </section>
+
+  <section class="card hide" id="work">
+    <div class="row"><span class="spin"></span><b id="workMsg"></b></div>
+    <p class="note" id="workNote"></p>
+  </section>
+
+  <section class="card hide" id="done">
+    <div class="row"><b id="t_ready"></b></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="dl" type="button"></button>
+      <button class="link" id="dlReport" type="button"></button>
+    </div>
+    <div id="review"></div>
+    <p class="note" id="t_privacy"></p>
+    <button class="link" id="del" type="button"></button>
+  </section>
+
+  <section class="card hide" id="fail">
+    <div class="box bad"><b id="failMsg"></b><div class="note" id="failDetail"></div></div>
+    <button class="primary" id="again" type="button"></button>
+  </section>
+</main>
+
+<script>
+const T = {
+ ar:{dir:"rtl",lang:"FR",
+  title:"nahw — تحويل PDF إلى Word قابل للتعديل",
+  sub:"ارفع ملف PDF (نصّي أو ممسوح ضوئياً) واحصل على ملف Word يدعم العربية من اليمين إلى اليسار.",
+  drop:"اسحب الملف إلى هنا أو اضغط للاختيار",
+  limits:(c)=>`PDF فقط · حتى ${c.max_mb} ميغابايت · حتى ${c.max_pages} صفحة`,
+  m1:"نفس شكل الملف الأصلي",m1d:"أقرب ما يمكن لتصميم الصفحة (مربعات نصّ). مناسب للأختام والجداول.",
+  m2:"سهل التعديل",m2d:"فقرات عادية في Word. أنسب إذا كنت ستعدّل النص كثيراً.",
+  go:"حوّل الملف",token:"رمز الدخول",tokenOk:"دخول",
+  queued:(n)=>`في قائمة الانتظار، قبلك ${n}`,running:"جارٍ التحويل…",
+  scanNote:(p)=>`ملف ممسوح ضوئياً: يستغرق التعرّف على النص نحو 15 ثانية للصفحة (${p} صفحة).`,
+  textNote:"ملف نصّي: عادةً ثوانٍ قليلة.",
+  ready:"الملف جاهز",dl:"تنزيل ملف Word",rep:"تنزيل تقرير المراجعة",
+  reviewT:"راجع هذه الأرقام قبل الاعتماد",
+  reviewP:(n,l)=>`هذا الملف ممسوح ضوئياً، والتعرّف على النص قد يخطئ. تم تظليل ${n} رقماً${l?` و${l} كلمة غير مؤكدة`:""} باللون الأصفر في ملف Word. قارن كل رقم بالأصل.`,
+  col:{page:"الصفحة",num:"الرقم",conf:"الثقة"},
+  noReview:"ملف نصّي: النص مأخوذ مباشرة من الـPDF دون تعرّف ضوئي.",
+  ppBad:"تنبيه: تعذّر ضبط اتجاه الكتابة تلقائياً في هذا الملف.",
+  privacy:(h)=>`تُحذف الملفات تلقائياً بعد ${h} ساعات.`,del:"احذف ملفاتي الآن",
+  again:"ملف آخر",
+  err:{too_big:(d)=>`الملف أكبر من ${d.max_mb} ميغابايت.`,not_pdf:"هذا ليس ملف PDF.",unreadable:"تعذّرت قراءة الملف أو أنه تالف.",
+   encrypted:"الملف محمي بكلمة سر. أزل الحماية ثم أعد المحاولة.",too_many_pages:(d)=>`عدد الصفحات أكبر من ${d.max_pages}.`,
+   coverage:"لم تُحفظ كل كلمات الملف في التحويل، فلم يُنشأ الملف حفاظاً على المحتوى.",numbers:"اختلفت الأرقام عن الأصل، فلم يُنشأ الملف.",
+   ocr:"تعذّر التعرّف على النص في هذا الملف (صفحة فارغة أو جودة سيئة جداً).",postprocess:"فشلت مرحلة ضبط اتجاه الكتابة.",
+   timeout:"استغرق التحويل وقتاً طويلاً جداً.",failed:"حدث خطأ غير متوقع.",auth:"رمز الدخول غير صحيح.",net:"تعذّر الاتصال بالخادم."}},
+ fr:{dir:"ltr",lang:"عربي",
+  title:"nahw — PDF vers Word modifiable",
+  sub:"Déposez un PDF (texte ou scan) et obtenez un fichier Word qui gère correctement l’arabe de droite à gauche.",
+  drop:"Glissez le fichier ici ou cliquez pour le choisir",
+  limits:(c)=>`PDF uniquement · jusqu’à ${c.max_mb} Mo · jusqu’à ${c.max_pages} pages`,
+  m1:"Même mise en page que l’original",m1d:"Au plus proche de la page (zones de texte). Idéal pour tampons et tableaux.",
+  m2:"Facile à modifier",m2d:"Paragraphes Word ordinaires. Préférable si vous allez beaucoup retoucher le texte.",
+  go:"Convertir",token:"Code d’accès",tokenOk:"Entrer",
+  queued:(n)=>`En file d’attente, ${n} avant vous`,running:"Conversion en cours…",
+  scanNote:(p)=>`Document scanné : la reconnaissance prend environ 15 s par page (${p} pages).`,
+  textNote:"Document texte : quelques secondes en général.",
+  ready:"Le fichier est prêt",dl:"Télécharger le fichier Word",rep:"Télécharger le rapport de vérification",
+  reviewT:"Vérifiez ces nombres avant de valider",
+  reviewP:(n,l)=>`Ce document est un scan et la reconnaissance peut se tromper. ${n} nombre(s)${l?` et ${l} mot(s) incertain(s)`:""} sont surlignés en jaune dans le fichier Word. Comparez chacun à l’original.`,
+  col:{page:"Page",num:"Nombre",conf:"Confiance"},
+  noReview:"Document texte : le texte est repris directement du PDF, sans reconnaissance optique.",
+  ppBad:"Attention : le sens d’écriture n’a pas pu être ajusté automatiquement dans ce fichier.",
+  privacy:(h)=>`Les fichiers sont supprimés automatiquement après ${h} h.`,del:"Supprimer mes fichiers maintenant",
+  again:"Autre fichier",
+  err:{too_big:(d)=>`Le fichier dépasse ${d.max_mb} Mo.`,not_pdf:"Ce n’est pas un PDF.",unreadable:"Fichier illisible ou endommagé.",
+   encrypted:"Le PDF est protégé par un mot de passe. Retirez la protection et réessayez.",too_many_pages:(d)=>`Plus de ${d.max_pages} pages.`,
+   coverage:"Des mots du document n’ont pas été conservés ; le fichier n’a donc pas été créé.",numbers:"Les nombres diffèrent de l’original ; le fichier n’a pas été créé.",
+   ocr:"Reconnaissance impossible (page vide ou qualité trop faible).",postprocess:"L’ajustement du sens d’écriture a échoué.",
+   timeout:"La conversion a pris trop de temps.",failed:"Erreur inattendue.",auth:"Code d’accès incorrect.",net:"Serveur injoignable."}}
+};
+const $=id=>document.getElementById(id);
+let lang=localStorage.getItem("nahw-lang")||((navigator.language||"").startsWith("fr")?"fr":"ar");
+let cfg={max_mb:50,max_pages:100,keep_hours:6,needs_token:false}, picked=null, jobId=null, timer=null, last=null;
+const tok=()=>sessionStorage.getItem("nahw-token")||"";
+const hdr=()=>tok()?{"X-Token":tok()}:{};
+function t(){return T[lang]}
+function render(){
+  const s=t(); document.documentElement.lang=lang; document.documentElement.dir=s.dir;
+  $("t_title").textContent=s.title; $("t_sub").textContent=s.sub; $("langBtn").textContent=s.lang;
+  $("t_drop").textContent=s.drop; $("t_limits").textContent=s.limits(cfg);
+  $("t_m1").textContent=s.m1;$("t_m1d").textContent=s.m1d;$("t_m2").textContent=s.m2;$("t_m2d").textContent=s.m2d;
+  $("go").textContent=s.go;$("t_token").textContent=s.token;$("tokenOk").textContent=s.tokenOk;
+  $("t_ready").textContent=s.ready;$("dl").textContent=s.dl;$("dlReport").textContent=s.rep;
+  $("t_privacy").textContent=s.privacy(cfg.keep_hours);$("del").textContent=s.del;$("again").textContent=s.again;
+  $("tokenCard").classList.toggle("hide",!(cfg.needs_token&&!tok()));
+  if(last)show(last);
+}
+function panel(name){for(const p of ["upload","work","done","fail"])$(p).classList.toggle("hide",p!==name)}
+function fail(key,d){const s=t();const m=s.err[key]||s.err.failed;$("failMsg").textContent=typeof m==="function"?m(d||{}):m;$("failDetail").textContent=(d&&d.detail)||"";panel("fail")}
+async function api(path,opt={}){
+  let r; try{r=await fetch(path,{...opt,headers:{...hdr(),...(opt.headers||{})}})}catch(e){throw{key:"net"}}
+  if(r.status===401){sessionStorage.removeItem("nahw-token");cfg.needs_token=true;render();throw{key:"auth"}}
+  return r;
+}
+async function start(){
+  const fd=new FormData(); fd.append("file",picked); fd.append("mode",document.querySelector("input[name=mode]:checked").value);
+  $("go").disabled=true;
+  try{
+    const r=await api("/api/jobs",{method:"POST",body:fd});
+    if(!r.ok){const j=await r.json().catch(()=>({}));const d=(j.detail&&typeof j.detail==="object")?j.detail:{};fail(d.key||"failed",d);return}
+    jobId=(await r.json()).id; panel("work"); poll();
+  }catch(e){fail(e.key||"failed")}finally{$("go").disabled=!picked}
+}
+function poll(){
+  clearInterval(timer);
+  const tick=async()=>{
+    try{
+      const j=await (await api("/api/jobs/"+jobId)).json(); last=j; 
+      if(j.status==="done"||j.status==="failed"){clearInterval(timer);show(j);return}
+      show(j);
+    }catch(e){clearInterval(timer);fail(e.key||"failed")}
+  };
+  tick(); timer=setInterval(tick,2000);
+}
+function show(j){
+  const s=t();
+  if(j.status==="queued"||j.status==="running"){
+    panel("work");
+    $("workMsg").textContent=j.status==="queued"?s.queued(j.queue_position||0):s.running;
+    $("workNote").textContent=j.scanned?s.scanNote(j.pages):s.textNote; return;
+  }
+  if(j.status==="failed"){fail(j.error_key,{detail:j.error_detail});return}
+  const r=j.result||{}; let h="";
+  if(r.review_required){
+    h+=`<div class="box warn"><b>${s.reviewT}</b><p style="margin:6px 0">${s.reviewP(r.numbers_count,r.low_confidence_count)}</p>`;
+    if(r.numbers.length){
+      h+=`<div class="scroll"><table><thead><tr><th>${s.col.page}</th><th>${s.col.num}</th><th>${s.col.conf}</th></tr></thead><tbody>`;
+      for(const n of r.numbers){const w=String(n.word||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+        h+=`<tr><td>${n.page??""}</td><td class="num">${w}</td><td>${n.confidence==null?"—":Math.round(n.confidence)+"%"}</td></tr>`}
+      h+="</tbody></table></div>";
+    }
+    h+="</div>";
+  }else if(!r.ocr_pages){h+=`<p class="note">${s.noReview}</p>`}
+  if(!r.postprocess_ok)h+=`<div class="box bad">${s.ppBad}</div>`;
+  $("review").innerHTML=h; panel("done");
+}
+async function save(path,name){
+  try{const r=await api(path); if(!r.ok)return; const b=await r.blob(); const a=document.createElement("a");
+    a.href=URL.createObjectURL(b); a.download=name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),4000)}
+  catch(e){fail(e.key||"failed")}
+}
+function pick(f){ if(!f)return; picked=f; $("picked").textContent=f.name+" ("+(f.size/1048576).toFixed(1)+" MB)"; $("go").disabled=false }
+$("drop").onclick=()=>$("file").click();
+$("drop").onkeydown=e=>{if(e.key==="Enter"||e.key===" ")$("file").click()};
+$("file").onchange=e=>pick(e.target.files[0]);
+$("drop").ondragover=e=>{e.preventDefault();$("drop").classList.add("over")};
+$("drop").ondragleave=()=>$("drop").classList.remove("over");
+$("drop").ondrop=e=>{e.preventDefault();$("drop").classList.remove("over");pick(e.dataTransfer.files[0])};
+$("go").onclick=start;
+$("dl").onclick=()=>save("/api/jobs/"+jobId+"/docx",(last&&last.name||"document")+".docx");
+$("dlReport").onclick=()=>save("/api/jobs/"+jobId+"/report",(last&&last.name||"document")+".report.json");
+$("del").onclick=async()=>{try{await api("/api/jobs/"+jobId,{method:"DELETE"})}catch(e){} reset()};
+$("again").onclick=reset;
+function reset(){clearInterval(timer);picked=null;jobId=null;last=null;$("file").value="";$("picked").textContent="";$("go").disabled=true;panel("upload")}
+$("langBtn").onclick=()=>{lang=lang==="ar"?"fr":"ar";localStorage.setItem("nahw-lang",lang);render()};
+$("tokenOk").onclick=()=>{sessionStorage.setItem("nahw-token",$("tokenIn").value);render()};
+(async()=>{try{cfg=await (await fetch("/api/config")).json()}catch(e){} render(); panel("upload")})();
+</script>
+</body>
+</html>
