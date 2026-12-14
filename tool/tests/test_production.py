@@ -1015,6 +1015,234 @@ class Bv01FallbackTests(unittest.TestCase):
             self.assertIn("Contract", xml)
 
 
+class LayoutBv05Tests(unittest.TestCase):
+    """Bug BV-05 in layout mode: per-page quality checks must not be disabled
+    just because another page requires OCR."""
+
+    @staticmethod
+    def _make_mixed_layout_pdf(path: Path) -> None:
+        """Page 1-2: digital Arabic (>40 chars). Page 3: scanned image-only."""
+        doc = pymupdf.open()
+        for i in range(2):
+            page = doc.new_page(width=595, height=842)
+            page.insert_text(
+                (60, 100 + i * 300),
+                "المحكمة الابتدائية في القضية رقم 4815 والقرار النهائي الصادر عنها",
+                fontsize=14,
+                fontname="helv",
+            )
+        # Scanned page: render text to an image and insert it (no text layer).
+        scan_src = pymupdf.open()
+        spage = scan_src.new_page()
+        spage.insert_text((60, 100), "قضية رقم 9991", fontsize=14, fontname="helv")
+        pix = spage.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY, alpha=False)
+        scan_src.close()
+        page = doc.new_page(width=595, height=842)
+        page.insert_image(page.rect, stream=pix.tobytes("png"))
+        doc.save(str(path))
+        doc.close()
+
+    def _run_layout(self, pdf: Path, out: Path) -> int:
+        args = build_parser().parse_args(["pdf2docx", str(pdf), "-o", str(out), "--mode", "layout"])
+        return _run(args)
+
+    def test_mixed_layout_checks_digital_pages_even_with_ocr_page(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "mixed.pdf"
+            out = Path(tmp) / "out.docx"
+            self._make_mixed_layout_pdf(pdf)
+            code = self._run_layout(pdf, out)
+            self.assertEqual(code, 0, "mixed layout document should convert successfully")
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            self.assertTrue(report["review_required"])
+            self.assertEqual(report["coverage"]["status"], "pass")
+            pages = report["coverage"]["pages"]
+            kinds = {p["page"]: p["kind"] for p in pages}
+            self.assertEqual(kinds.get(1), "digital")
+            self.assertEqual(kinds.get(2), "digital")
+            self.assertEqual(kinds.get(3), "ocr")
+            ocr_page = next(p for p in pages if p["page"] == 3)
+            self.assertEqual(ocr_page["status"], "not_applicable")
+            for p in pages:
+                if p["kind"] == "digital":
+                    self.assertEqual(p["status"], "pass")
+
+    def test_layout_dropped_digital_text_fails_exit_4(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract not installed")
+        from docdesk import layout
+
+        original = layout._text_spans
+
+        def mock_text_spans(para, page, font, traces):
+            if page.number == 0:
+                # Simulate page 1's digital words being lost.
+                return 0, []
+            return original(para, page, font, traces)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "mixed.pdf"
+            out = Path(tmp) / "out.docx"
+            self._make_mixed_layout_pdf(pdf)
+            with patch(
+                "docdesk.layout._text_spans", side_effect=mock_text_spans
+            ):
+                code = self._run_layout(pdf, out)
+            self.assertEqual(code, 4, "losing digital page text must fail exit 4")
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            self.assertEqual(report["coverage"]["status"], "fail")
+            page1 = next(p for p in report["coverage"]["pages"] if p["page"] == 1)
+            self.assertEqual(page1["kind"], "digital")
+            self.assertEqual(page1["status"], "fail")
+            self.assertGreater(page1["missing_count"], 0)
+            ocr_page = next(p for p in report["coverage"]["pages"] if p["page"] == 3)
+            self.assertEqual(ocr_page["kind"], "ocr")
+            self.assertEqual(ocr_page["status"], "not_applicable")
+
+    def test_layout_missing_number_fails_exit_5(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract not installed")
+        from docdesk import layout
+
+        original = layout._text_spans
+
+        def mock_text_spans(para, page, font, traces):
+            count, words = original(para, page, font, traces)
+            if page.number == 0:
+                # Replace the single number group in page 1's editable output
+                # so the source number is missing while word coverage stays
+                # above 98% (the number is one token out of a long text).
+                words = [w.replace("4815", "9999") for w in words]
+            return count, words
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "number.pdf"
+            out = Path(tmp) / "out.docx"
+            doc = pymupdf.open()
+            # Page 1: long digital English text containing a single number
+            # group 4815/2026 on one line, so replacing it keeps coverage
+            # above 98% while the number check fails.
+            page1 = doc.new_page(width=595, height=842)
+            lines = [
+                "The court hereby orders the defendant to pay the sum specified "
+                "in the judgment and to appear before the court."
+            ] * 25
+            lines.insert(10, "The case number is 4815/2026.")
+            y = 100
+            for line in lines:
+                page1.insert_text((60, y), line, fontsize=10, fontname="helv")
+                y += 14
+            # Page 2: scanned image-only.
+            scan_src = pymupdf.open()
+            spage = scan_src.new_page()
+            spage.insert_text((60, 100), "قضية رقم 9991", fontsize=14, fontname="helv")
+            pix = spage.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY, alpha=False)
+            scan_src.close()
+            page2 = doc.new_page(width=595, height=842)
+            page2.insert_image(page2.rect, stream=pix.tobytes("png"))
+            doc.save(str(pdf))
+            doc.close()
+            with patch(
+                "docdesk.layout._text_spans", side_effect=mock_text_spans
+            ):
+                code = self._run_layout(pdf, out)
+            self.assertEqual(code, 5, "missing number must fail exit 5")
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            self.assertEqual(report["number_groups"]["status"], "fail")
+            self.assertIn("4815/2026", report["number_groups"]["missing"])
+
+    def test_layout_fallback_page_included_exactly_once(self):
+        from unittest.mock import patch
+        from docdesk import layout
+        from docdesk.ocr import OcrFailure
+
+        original_ocr_lines = layout._ocr_lines
+
+        def mock_ocr_lines(para, page, font, dpi, lang, psm, **kwargs):
+            if page.number == 1:
+                raise OcrFailure("forced ocr failure")
+            return original_ocr_lines(para, page, font, dpi, lang, psm, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Page 1 long (digital). Page 2 short -> OCR -> forced failure -> fallback.
+            pdf = Path(tmp) / "mixed.pdf"
+            out = Path(tmp) / "out.docx"
+            doc = pymupdf.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((60, 100), "The court hereby orders the defendant to pay the sum", fontsize=13, fontname="helv")
+            page2 = doc.new_page(width=595, height=842)
+            page2.insert_text((60, 100), "Contract", fontsize=13, fontname="helv")
+            doc.save(str(pdf))
+            doc.close()
+            with patch("docdesk.layout._ocr_lines", side_effect=mock_ocr_lines):
+                code = self._run_layout(pdf, out)
+            self.assertEqual(code, 0)
+            self.assertTrue(out.exists())
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            self.assertEqual(report["coverage"]["status"], "pass")
+            pages = report["coverage"]["pages"]
+            kinds = {p["page"]: p["kind"] for p in pages}
+            self.assertEqual(kinds.get(1), "digital")
+            self.assertEqual(kinds.get(2), "fallback")
+            # Fallback page appears exactly once.
+            self.assertEqual(sum(1 for p in pages if p["page"] == 2), 1)
+            fallback_page = next(p for p in pages if p["page"] == 2)
+            self.assertEqual(fallback_page["status"], "pass")
+            with zipfile.ZipFile(out) as zf:
+                xml = zf.read("word/document.xml").decode("utf-8", "replace")
+            self.assertIn("court hereby orders", xml)
+            self.assertIn("Contract", xml)
+
+    def test_layout_ocr_only_document_not_applicable(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "scan.pdf"
+            out = Path(tmp) / "out.docx"
+            # Build a single-page image-only PDF (no text layer).
+            scan_src = pymupdf.open()
+            spage = scan_src.new_page()
+            spage.insert_text((60, 100), "قضية رقم 9991", fontsize=14, fontname="helv")
+            pix = spage.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY, alpha=False)
+            scan_src.close()
+            doc = pymupdf.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_image(page.rect, stream=pix.tobytes("png"))
+            doc.save(str(pdf))
+            doc.close()
+            code = self._run_layout(pdf, out)
+            self.assertEqual(code, 0)
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            self.assertEqual(report["coverage"]["status"], "not_applicable")
+            for p in report["coverage"]["pages"]:
+                self.assertEqual(p["kind"], "ocr")
+                self.assertEqual(p["status"], "not_applicable")
+
+    def test_layout_all_digital_document_no_regression(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "digital.pdf"
+            out = Path(tmp) / "out.docx"
+            doc = pymupdf.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text(
+                (60, 100),
+                "المحكمة الابتدائية في القضية رقم 4815 والقرار النهائي الصادر عنها",
+                fontsize=14,
+                fontname="helv",
+            )
+            doc.save(str(pdf))
+            doc.close()
+            code = self._run_layout(pdf, out)
+            self.assertEqual(code, 0)
+            report = json.loads(out.with_suffix(".report.json").read_text())
+            self.assertEqual(report["coverage"]["status"], "pass")
+            for p in report["coverage"]["pages"]:
+                self.assertEqual(p["kind"], "digital")
+                self.assertEqual(p["status"], "pass")
+
+
 if __name__ == "__main__":
     unittest.main()
 

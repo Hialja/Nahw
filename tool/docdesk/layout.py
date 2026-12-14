@@ -413,7 +413,9 @@ def _logical_mixed(chars, rtl: bool = True) -> str:
 
 
 def _text_spans(para, page, font, traces):
+    """Write digital text spans as editable boxes; return (box_count, words)."""
     count = 0
+    words: list[str] = []
     for block in page.get_text("rawdict")["blocks"]:
         if block["type"] != 0:
             continue
@@ -445,6 +447,7 @@ def _text_spans(para, page, font, traces):
                 if not _is_mixed(text):
                     _textbox(para, text, *span["bbox"], span["size"], bold,
                              italic, span["color"], font)
+                    words.append(text)
                     count += 1
                     continue
                 # Dates, case numbers and amounts must stay in one box. Separate
@@ -455,8 +458,9 @@ def _text_spans(para, page, font, traces):
                 if mixed.strip():
                     _textbox(para, mixed, *span["bbox"], span["size"], bold,
                              italic, span["color"], font)
+                    words.append(mixed)
                     count += 1
-    return count
+    return count, words
 
 
 def _ocr_lines(para, page, font, dpi, lang, psm, faint=None, timeout=180,
@@ -491,6 +495,7 @@ def _ocr_lines(para, page, font, dpi, lang, psm, faint=None, timeout=180,
     lines = ocr._cluster_lines(primary, dpi, flag_numbers=True)
     kept = []
     count = 0
+    words: list[str] = []
     for line in lines:
         # A watermark is faint, but OCR still reads it; writing it back as a
         # solid box is what made scanned marks look darker than the original.
@@ -509,6 +514,7 @@ def _ocr_lines(para, page, font, dpi, lang, psm, faint=None, timeout=180,
             highlight=uncertain,
         )
         kept.append(line)
+        words.append(line.text)
         count += 1
     if low_out is not None or numbers_out is not None:
         low_conf, numbers = ocr.low_confidence_words(
@@ -518,7 +524,7 @@ def _ocr_lines(para, page, font, dpi, lang, psm, faint=None, timeout=180,
             low_out.extend(low_conf)
         if numbers_out is not None:
             numbers_out.extend(numbers)
-    return count
+    return count, words
 
 
 def build_layout(
@@ -543,8 +549,13 @@ def build_layout(
     ocr_fallback = 0
     low_confidence: list[dict] = []
     numbers_ocr: list[dict] = []
+    # Per-page source kind and the editable words placed on that page. Used by
+    # the CLI to run coverage/number checks per digital/fallback page instead
+    # of switching all checks off whenever any page requires OCR (bug BV-05).
+    pages_detail: list[dict] = []
 
     for index, page in enumerate(source):
+        pageno = index + 1
         if index == 0:
             _setup(doc, page)
         elif not page.rect == source[0].rect:
@@ -565,23 +576,37 @@ def build_layout(
             flag = False
         if flag:
             ocr_pages += 1
+            page_kind = "ocr"
             try:
-                text_boxes += _ocr_lines(
+                n, page_words = _ocr_lines(
                     para, page, font, dpi, lang, psm,
                     timeout=timeout, low_out=low_confidence,
                     numbers_out=numbers_ocr,
                 )
+                text_boxes += n
             except ocr.OcrFailure:
                 # OCR failed on this page. If the page has an embedded text
                 # layer (even fragmented), fall back to it. A truly blank page
                 # still raises so no empty DOCX is written.
                 if page.get_text("text").strip():
                     ocr_fallback += 1
-                    text_boxes += _text_spans(para, page, font, traces)
+                    page_kind = "fallback"
+                    n, page_words = _text_spans(para, page, font, traces)
+                    text_boxes += n
                 else:
                     raise
         else:
-            text_boxes += _text_spans(para, page, font, traces)
+            page_kind = "digital"
+            n, page_words = _text_spans(para, page, font, traces)
+            text_boxes += n
+
+        pages_detail.append(
+            {
+                "page": pageno,
+                "kind": page_kind,
+                "element_words": page_words,
+            }
+        )
 
         if index < len(source) - 1:
             br = doc.add_paragraph()
@@ -604,6 +629,7 @@ def build_layout(
         "pages": len(source),
         "pages_ocr": ocr_pages,
         "pages_ocr_fallback": ocr_fallback,
+        "pages_detail": pages_detail,
         "low_confidence": low_confidence,
         "numbers_ocr": numbers_ocr,
         "mode": "layout",
